@@ -1,3 +1,6 @@
+import { useEffect } from 'react';
+import { getUploaderNameError } from '../lib/validation';
+
 interface SettingsModalProps {
   hasMultipleUploaders: boolean;
   allowUpload: boolean;
@@ -32,10 +35,29 @@ export function SettingsModal({
   onNameBlur,
   onClose,
 }: SettingsModalProps) {
+  const nameError = uploaderName.trim().length > 0 ? getUploaderNameError(uploaderName) : null;
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [onClose]);
+
   return (
     <div className="modal-overlay" onClick={onClose}>
-      <div className="modal-container settings-modal" onClick={(e) => e.stopPropagation()}>
-        <h3 className="modal-title">Settings</h3>
+      <div
+        className="modal-container settings-modal"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="settings-modal-title"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <h3 id="settings-modal-title" className="modal-title">Settings</h3>
 
         {hasMultipleUploaders && (
           <div className="settings-section">
@@ -54,11 +76,11 @@ export function SettingsModal({
               ))}
             </div>
             <div className="filter-actions">
-              <button className="filter-link" onClick={onSelectAllUploaders}>
+              <button type="button" className="filter-link" onClick={onSelectAllUploaders}>
                 Select All
               </button>
               <span className="filter-separator">·</span>
-              <button className="filter-link" onClick={onClearAllUploaders}>
+              <button type="button" className="filter-link" onClick={onClearAllUploaders}>
                 Clear All
               </button>
             </div>
@@ -73,17 +95,23 @@ export function SettingsModal({
             <div className="settings-section-label">Uploader Name</div>
             <input
               type="text"
-              className="modal-input settings-name-input"
+              className={`modal-input settings-name-input ${nameError ? 'input-invalid' : ''}`}
               placeholder="Your Name"
+              maxLength={64}
               value={uploaderName}
               onChange={(e) => onNameChange(e.target.value)}
               onBlur={onNameBlur}
             />
+            {nameError && (
+              <div className="modal-field-error" role="alert">
+                {nameError}
+              </div>
+            )}
           </div>
         )}
 
         <div className="modal-actions">
-          <button className="modal-btn-confirm" onClick={onClose}>
+          <button type="button" className="modal-btn-confirm" onClick={onClose}>
             Done
           </button>
         </div>

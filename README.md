@@ -9,8 +9,8 @@ Share photos and albums from [Immich](https://github.com/immich-app/immich) with
 
 > [!NOTE]
 >
-> This project has been tested working with Immich 3.0.2. It will not work with
-> past versions, and future versions _may_ include breaking API changes,
+> This project has been tested working with Immich 3.3.5. It will not work with
+> past versions (< 3.0), and future versions _may_ include breaking API changes,
 > requiring this codebase to be updated.
 
 ---
@@ -18,23 +18,23 @@ Share photos and albums from [Immich](https://github.com/immich-app/immich) with
 ## Features
 
 - **Stateless Proxy**: Does not keep local state; validates requests against Immich's share IDs/slugs.
-- **Media Support**: Proxies both images and videos. Video support includes range requests for seeking and playback compatibility.
-- **Password Support**: Supports Immich's native password-protected shares using session cookies.
+- **Media Support**: Proxies both images and videos with Range requests for seeking and `If-None-Match` / `If-Modified-Since` conditional GET (`304 Not Modified`) passthrough.
+- **Password Support**: Supports Immich's native password-protected shares using `HttpOnly` session cookies and an AJAX JSON unlock flow with inline error and rate-limit feedback.
 - **Download Management**:
-    - **Download All**: Allows downloading the entire share as a ZIP archive.
-    - **Selection-based Downloads**: Users can select specific assets in the gallery to download as a custom ZIP.
-- **Upload Support**: Users can upload media directly to shared albums via the proxy.
+    - **Download All / Filtered**: Allows downloading the entire share (or the active filtered subset) as a streamed ZIP archive.
+    - **Selection-based Downloads**: Users can select up to 5,000 specific assets and download them via `POST` as a streamed ZIP archive (selection UI is hidden on download-disabled shares).
+- **Upload Support**: Users can upload media directly to shared albums via the proxy (3 concurrent uploads, continue-on-error with retry-failed, cancellation, `beforeunload` warning, and client-side uploader name validation).
     - Uploaded assets are processed in the background, added to the shared album, and tagged with `SharedBy/{uploader_name}` using the configured upload service account API key (`IMMICH_API_KEY_UPLOAD_USER`).
     - A **deferred tag guard** re-checks each upload's `SharedBy/{name}` tag on a schedule after upload and re-applies it if Immich's metadata-extraction job strips it (keyword-less files otherwise lose the attribution tag). On by default; tune via `IPP_TAG_GUARD` / `IPP_TAG_GUARD_SCHEDULE`.
-    - **Real-Time Upload Status**: See photos stream into the album as they're uploaded!
+    - **Real-Time Upload Status**: Event-driven, session-scoped SSE streams freshly uploaded photos straight into the album as soon as they finish processing.
 - **Gallery UI**:
-    - Chronological grouping of assets by date.
+    - Chronological grouping of assets by date with ThumbHash blur previews and video duration badges.
+    - Modern React lightbox (`yet-another-react-lightbox`) with mobile swipe, pinch-to-zoom, pull-down-to-close, Android Back button support, lazy desktop filmstrip, capture metadata info overlay, and copyable `#slide=<id>` deep links.
     - Lazy loading of grid tiles using `IntersectionObserver` for performance in large albums.
-    - Responsive layout for desktop and mobile browsers.
-    - Render Uploader Attribution Badges (pulled from `SharedBy/{name}` tags).
-    - **Filter by Uploader**: When an album has multiple uploaders, a settings gear appears with a checkbox filter to show/hide photos by uploader. Includes photo counts per uploader, Select All / Clear All, and a visual indicator on the gear when filtering is active.
+    - Render Uploader Attribution Badges (pulled from `SharedBy/{name}` tags) when an album has multiple contributors.
+    - **Filters & Sort**: Filter by uploader (with counts, Select All / Clear All, and removable filter pills), filter by media type (All / Photos / Videos), and toggle sort order (Newest / Oldest).
     - **Precision Date Scrubber**: Customized date scrubber with top-visible asset tracking, custom resting states, and proportional drag-scrubbing.
-- **SEO/Metadata**: Server-side rendering (SSR) provides OpenGraph meta tags for link previews. Meta tag values are HTML-escaped and URL-encoded to prevent stored XSS.
+- **SEO & Instant First Paint**: Server-side HTML injection provides OpenGraph meta tags (HTML-escaped to prevent XSS) and embeds initial share JSON so the SPA mounts with zero extra round-trip.
 
 ---
 
@@ -95,20 +95,19 @@ Configuration is handled via environment variables.
 | Variable                         | Required | Description                                                                                                                                           |
 | :------------------------------- | :------: | :---------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `IMMICH_URL`                     |   Yes    | The internal URL of your Immich instance (e.g., `http://192.168.1.50:2283`).                                                                          |
-| `LEPTOS_SITE_ROOT`               |    No    | Path to the static assets directory. Defaults to `target/site`.                                                                                       |
-| `LEPTOS_SITE_ADDR`               |    No    | Address and port to bind to. Defaults to `127.0.0.1:3000`.                                                                                            |
+| `IPP_SITE_ROOT`                  |    No    | Path to the static assets directory (also accepts `LEPTOS_SITE_ROOT`). Defaults to `target/site`.                                                     |
+| `IPP_BIND_ADDR`                  |    No    | Address and port to bind to (also accepts `LEPTOS_SITE_ADDR`). Defaults to `127.0.0.1:3000`.                                                          |
 | `IMMICH_API_KEY`                 |    No    | Admin/owner API key. Enables password detection, link-not-found resolution, and name fallback resolution.                                             |
 | `IMMICH_API_KEY_UPLOAD_USER`     |    No    | Service account/user API key for uploads. Enabling upload support requires this key.                                                                  |
 | `IPP_PUBLIC_BASE_URL`            |    No    | The public URL of the proxy (e.g., `https://photos.example.com`). Used for SEO/OpenGraph preview tags. Generated dynamically from headers if omitted. |
 | `IPP_TAG_GUARD_SCHEDULE`         |    No    | Comma-separated re-check delays in seconds for the tag guard. Defaults to `2,4,8,16,30`.                                                              |
 | `IPP_TAG_GUARD`                  |    No    | Set to `0`/`false` to disable the deferred uploader-tag guard (see Features → Upload Support). Enabled by default.                                    |
 | `IPP_TTL_SHARE_CACHE_SECS`       |    No    | TTL (seconds) for the in-memory share-details cache. Defaults to `45`. Entries are also proactively invalidated when an upload mutates an album.      |
-| `IPP_TTL_STATUS_LINK_CACHE_SECS` |    No    | TTL (seconds) for the short-lived upload-status permission cache. Defaults to `60`. Avoids upstream share key re-validation per poll tick.            |
+| `IPP_TTL_STATUS_LINK_CACHE_SECS` |    No    | TTL (seconds) for the short-lived upload-status permission cache. Defaults to `60`. Avoids upstream share key re-validation per stream.               |
 | `IPP_UPLOAD_CONCURRENCY`         |    No    | Max number of simultaneous background tag/album jobs across uploads. Defaults to `4` (minimum `1`).                                                   |
 | `IPP_MAX_UPLOAD_BYTES`           |    No    | Max size (bytes) for a single uploaded file via `/share/{key}/upload`. Defaults to `268435456` (256 MiB, minimum 1 MiB).                              |
 | `IPP_TRUST_PROXY`                |    No    | Set to `1`/`true` when behind a trusted reverse proxy (e.g., Nginx) so per-IP rate limiting reads `X-Real-IP` / `CF-Connecting-IP` / `X-Forwarded-For`. Defaults to `0` (uses TCP peer IP). |
-
-> **Logging:** the proxy currently writes logs straight to stdout/stderr; there is no log-level filtering and no `RUST_LOG` variable.
+| `RUST_LOG`                       |    No    | Structured log filter via `tracing-subscriber` (e.g., `info`, `debug`, `immich_public_proxy_rs=debug`). Defaults to `info`.                           |
 
 ### API Key Permissions and Features
 
@@ -185,8 +184,12 @@ server {
     listen 443 ssl;
     server_name photos.example.com;
 
-    # Tight default body cap prevents oversized POSTs on / and /share/unlock;
-    # /upload overrides this to match IPP_MAX_UPLOAD_BYTES (256 MiB + framing).
+    # Let the Rust backend handle Brotli/Gzip compression (avoids double-compression,
+    # ETag weakening, and accidental buffering on SSE streams).
+    gzip off;
+
+    # Tight default body cap prevents oversized POSTs on / and /api/share/*/unlock;
+    # /upload (260m) and /download (512k) override this below.
     client_max_body_size 64k;
 
     # Keep buffering ON by default for lightweight HTML/JSON & thumbnails/previews
@@ -203,7 +206,7 @@ server {
     proxy_set_header Connection $connection_upgrade;
 
     # 1. Password unlock — tight edge brute-force limit (pairs with Rust limiter)
-    location = /share/unlock {
+    location ~ ^/api/share/[^/]+/unlock$ {
         limit_req zone=ipp_auth burst=5 nodelay;
         proxy_pass http://127.0.0.1:3000;
     }
@@ -218,7 +221,7 @@ server {
         proxy_pass http://127.0.0.1:3000;
     }
 
-    # 3. Real-time SSE upload status stream (must appear before generic /status)
+    # 3. Real-time SSE upload status stream
     location ~ ^/share/[^/]+/status/stream$ {
         proxy_set_header Connection "";
         proxy_buffering off;
@@ -227,13 +230,9 @@ server {
         proxy_pass http://127.0.0.1:3000;
     }
 
-    # 4. Status polling fallback
-    location ~ ^/share/[^/]+/status(/.*)?$ {
-        proxy_pass http://127.0.0.1:3000;
-    }
-
-    # 5. Bulk ZIP downloads — stream without spooling to proxy_temp
+    # 4. Bulk ZIP downloads (GET full album / POST up to 5,000 selected asset IDs)
     location ~ ^/share/[^/]+/download$ {
+        client_max_body_size 512k;
         proxy_buffering off;
         proxy_cache off;
         proxy_read_timeout 600s;

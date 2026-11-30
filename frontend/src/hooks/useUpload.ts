@@ -1,51 +1,224 @@
-import { useState, useRef, useEffect } from 'react';
+import { useState, useRef, useEffect, useCallback } from 'react';
 import type { SafeAsset } from '../types/generated/SafeAsset';
-import { startBatchStatusPoll, startStatusStream } from '../lib/uploadStatus';
+import type { UploadSuccessResponse } from '../types/generated/UploadSuccessResponse';
+import { startStatusStream } from '../lib/uploadStatus';
+import { getUploaderNameError } from '../lib/validation';
+
+const UPLOAD_CONCURRENCY = 3;
 
 interface UseUploadArgs {
   realKey: string;
   allowUpload: boolean;
-  // Gallery-side sink for each ready asset. It owns setAssets/setDisplayCount,
-  // so it stays in the component and is passed in here.
   onAssetReady: (asset: SafeAsset) => void;
 }
 
+export interface UploadToastStatus {
+  type: 'success' | 'partial' | 'failed';
+  message: string;
+}
+
 /**
- * Owns the whole upload subsystem extracted from GalleryPage: upload progress
- * state, the drag-and-drop overlay state, the uploader-name prompt modal, the
- * file-POST loop wired to the SSE/poll status watcher, and the auto-dismiss
- * toast effect. `uploaderName`/`setUploaderName` are exposed because the
- * SettingsModal also reads and edits the uploader name. `onAssetReady` is the
- * gallery-side sink invoked as each uploaded asset becomes ready. Extracted
- * verbatim from GalleryPage; behavior-preserving.
+ * Upload subsystem:
+ * - Concurrent uploads (3 workers) with continue-on-error and retry-failed
+ * - Cancellable via AbortController
+ * - `beforeunload` warning while uploads are in flight
+ * - Live SSE streaming + processing counter
+ * - Client-side uploader name validation matching the Rust backend
  */
 export function useUpload({ realKey, allowUpload, onAssetReady }: UseUploadArgs) {
   const [isUploading, setIsUploading] = useState(false);
   const [uploadProgress, setUploadProgress] = useState({ completed: 0, total: 0 });
-  const [uploadStatus, setUploadStatus] = useState<{ type: 'success' | 'failed'; message?: string } | null>(null);
+  const [processingCount, setProcessingCount] = useState(0);
+  const [uploadStatus, setUploadStatus] = useState<UploadToastStatus | null>(null);
+  const [failedFiles, setFailedFiles] = useState<File[]>([]);
   const [isDragOver, setIsDragOver] = useState(false);
   const dragCounterRef = useRef(0);
 
-  // Upload name prompt modal (kept separate from settings for the upload flow)
   const [showNameModal, setShowNameModal] = useState(false);
-  const [uploaderName, setUploaderName] = useState(() => localStorage.getItem('uploader_name') || '');
+  const [uploaderName, setUploaderName] = useState(
+    () => localStorage.getItem('uploader_name') || '',
+  );
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const pendingDropFilesRef = useRef<File[] | null>(null);
+  const abortControllerRef = useRef<AbortController | null>(null);
 
-  // Auto-dismiss upload toast
+  // Warn user before accidentally closing/reloading the tab during active uploads.
   useEffect(() => {
-    if (!uploadStatus || isUploading) return;
-    const delay = uploadStatus.type === 'failed' ? 8000 : 4000;
-    const timer = setTimeout(() => setUploadStatus(null), delay);
-    return () => clearTimeout(timer);
-  }, [uploadStatus, isUploading]);
+    if (!isUploading) return;
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = '';
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+  }, [isUploading]);
 
-  // Upload helpers
+  // Auto-dismiss success toast (keep partial/failed toasts visible longer or until dismissed/retried).
+  useEffect(() => {
+    if (!uploadStatus || isUploading || processingCount > 0) return;
+    if (uploadStatus.type !== 'success') return;
+    const timer = setTimeout(() => setUploadStatus(null), 4000);
+    return () => clearTimeout(timer);
+  }, [uploadStatus, isUploading, processingCount]);
+
+  const dismissUploadStatus = useCallback(() => {
+    setUploadStatus(null);
+    setFailedFiles([]);
+  }, []);
+
+  const cancelUpload = useCallback(() => {
+    abortControllerRef.current?.abort();
+  }, []);
+
+  const uploadFiles = useCallback(
+    async (files: File[], explicitName?: string) => {
+      if (files.length === 0) return;
+
+      const resolvedName = (
+        explicitName ??
+        localStorage.getItem('uploader_name') ??
+        uploaderName
+      ).trim();
+      const nameErr = getUploaderNameError(resolvedName);
+      if (nameErr) {
+        pendingDropFilesRef.current = files;
+        setUploaderName(resolvedName);
+        setShowNameModal(true);
+        return;
+      }
+
+      const count = files.length;
+      const controller = new AbortController();
+      abortControllerRef.current = controller;
+
+      setIsUploading(true);
+      setUploadProgress({ completed: 0, total: count });
+      setProcessingCount(0);
+      setUploadStatus(null);
+      setFailedFiles([]);
+
+      const encodedName = encodeURIComponent(resolvedName);
+      const pendingIds = new Set<string>();
+
+      const poller = startStatusStream(realKey, {
+        onAssetReady: (asset) => {
+          pendingIds.delete(asset.id);
+          setProcessingCount(pendingIds.size);
+          onAssetReady(asset);
+        },
+        onAssetErrored: (id) => {
+          pendingIds.delete(id);
+          setProcessingCount(pendingIds.size);
+        },
+        onDone: () => {
+          pendingIds.clear();
+          setProcessingCount(0);
+        },
+      });
+
+      const uploadUrl = `/share/${realKey}/upload?session=${encodeURIComponent(poller.sessionToken)}`;
+
+      const failed: File[] = [];
+      let succeeded = 0;
+      let nextIndex = 0;
+
+      const worker = async () => {
+        while (!controller.signal.aborted) {
+          const idx = nextIndex++;
+          if (idx >= count) break;
+          const file = files[idx];
+          const fileDate = new Date(file.lastModified).toISOString();
+
+          const formData = new FormData();
+          // Append small metadata fields before assetData so the proxy validates
+          // all metadata fields before streaming the payload to Immich.
+          formData.append('deviceAssetId', file.name);
+          formData.append('deviceId', 'immich-public-proxy');
+          formData.append('fileCreatedAt', fileDate);
+          formData.append('fileModifiedAt', fileDate);
+          formData.append('assetData', file, file.name);
+
+          try {
+            const res = await fetch(uploadUrl, {
+              method: 'POST',
+              body: formData,
+              signal: controller.signal,
+              headers: { 'x-uploader-name': encodedName },
+            });
+            if (!res.ok) {
+              failed.push(file);
+            } else {
+              const uploadResult: UploadSuccessResponse = await res.json();
+              pendingIds.add(uploadResult.id);
+              setProcessingCount(pendingIds.size);
+              poller.add(uploadResult.id);
+              succeeded++;
+            }
+          } catch (err) {
+            if (err instanceof DOMException && err.name === 'AbortError') {
+              break;
+            }
+            failed.push(file);
+          } finally {
+            if (!controller.signal.aborted) {
+              setUploadProgress((p) => ({ ...p, completed: p.completed + 1 }));
+            }
+          }
+        }
+      };
+
+      const workerCount = Math.min(UPLOAD_CONCURRENCY, count);
+      await Promise.all(Array.from({ length: workerCount }, () => worker()));
+
+      poller.done();
+      abortControllerRef.current = null;
+      setIsUploading(false);
+
+      if (controller.signal.aborted) {
+        setUploadStatus({
+          type: 'partial',
+          message:
+            succeeded > 0
+              ? `Upload cancelled (${succeeded} uploaded)`
+              : 'Upload cancelled',
+        });
+      } else if (failed.length === 0) {
+        setUploadStatus({
+          type: 'success',
+          message:
+            count === 1 ? 'Uploaded 1 file' : `Uploaded ${count} files`,
+        });
+      } else if (succeeded > 0) {
+        setFailedFiles(failed);
+        setUploadStatus({
+          type: 'partial',
+          message: `Uploaded ${succeeded}/${count} (${failed.length} failed)`,
+        });
+      } else {
+        setFailedFiles(failed);
+        setUploadStatus({
+          type: 'failed',
+          message:
+            failed.length === 1
+              ? `Failed to upload ${failed[0].name}`
+              : `Failed to upload ${failed.length} files`,
+        });
+      }
+    },
+    [realKey, uploaderName, onAssetReady],
+  );
+
+  const retryFailed = useCallback(() => {
+    if (failedFiles.length === 0 || isUploading) return;
+    const toRetry = [...failedFiles];
+    void uploadFiles(toRetry);
+  }, [failedFiles, isUploading, uploadFiles]);
+
   const triggerFileInput = () => {
     const name = (localStorage.getItem('uploader_name') || '').trim();
-    if (!name) {
-      setUploaderName('');
+    if (getUploaderNameError(name)) {
+      setUploaderName(name);
       setShowNameModal(true);
     } else {
       fileInputRef.current?.click();
@@ -61,117 +234,28 @@ export function useUpload({ realKey, allowUpload, onAssetReady }: UseUploadArgs)
   const onConfirmName = (e: React.FormEvent) => {
     e.preventDefault();
     const name = uploaderName.trim();
-    if (name) {
-      localStorage.setItem('uploader_name', name);
-      setShowNameModal(false);
-      // If the name modal was triggered by a drag-and-drop, upload those
-      // stashed files directly instead of popping the file picker.
-      const pending = pendingDropFilesRef.current;
-      if (pending && pending.length > 0) {
-        pendingDropFilesRef.current = null;
-        void uploadFiles(pending);
-      } else {
-        // Small timeout to allow state to settle before file dialog
-        setTimeout(() => {
-          fileInputRef.current?.click();
-        }, 50);
-      }
-    }
-  };
-
-  // Upload-status watchers live in ./lib/uploadStatus. Both expose the same
-  // { add(id), done() } controller; `USE_SSE` selects server-push (SSE) over the
-  // batched client poll. `onAssetReady` is the gallery-side sink for each ready
-  // asset (it owns setAssets/setDisplayCount, so it stays in the component).
-  const USE_SSE = true;
-
-  const uploadFiles = async (files: File[]) => {
-    if (files.length === 0) return;
-
-    const count = files.length;
-    setIsUploading(true);
-    setUploadProgress({ completed: 0, total: count });
-    setUploadStatus(null);
-
-    const encodedName = encodeURIComponent(uploaderName.trim());
-    let success = true;
-    let failedName = '';
-
-    // Start the status watcher up front so each asset can flow back into the
-    // gallery as soon as it's ready. Both implementations share the same
-    // { add(id), done() } controller shape; `USE_SSE` selects server-push (SSE)
-    // vs. the batched client poll. (For SSE, `add` only buffers ids and the stream
-    // actually opens on `done()` — see startStatusStream for why.)
-    const poller = USE_SSE
-      ? startStatusStream(realKey, { onAssetReady })
-      : startBatchStatusPoll(realKey, { onAssetReady });
-
-    // SSE uses a server-tracked, session-scoped pending set: tag every upload with
-    // the controller's session token so the open stream picks the asset up on its
-    // next tick. The poll path has no session token, so the param is simply omitted.
-    const sessionToken = 'sessionToken' in poller ? poller.sessionToken : undefined;
-    const uploadUrl = sessionToken
-      ? `/share/${realKey}/upload?session=${encodeURIComponent(sessionToken)}`
-      : `/share/${realKey}/upload`;
-
-    for (let i = 0; i < count; i++) {
-      const file = files[i];
-      const fileDate = new Date(file.lastModified).toISOString();
-
-      const formData = new FormData();
-      // Append small metadata fields before assetData so the proxy can validate
-      // all metadata fields before streaming the file payload to Immich.
-      formData.append('deviceAssetId', file.name);
-      formData.append('deviceId', 'immich-public-proxy');
-      formData.append('fileCreatedAt', fileDate);
-      formData.append('fileModifiedAt', fileDate);
-      formData.append('assetData', file, file.name);
-
-      try {
-        const res = await fetch(uploadUrl, {
-          method: 'POST',
-          body: formData,
-          headers: {
-            'x-uploader-name': encodedName,
-          },
-        });
-        if (!res.ok) {
-          success = false;
-          failedName = file.name;
-          break;
-        }
-        const uploadResult: { id: string } = await res.json();
-        poller.add(uploadResult.id);
-      } catch {
-        success = false;
-        failedName = file.name;
-        break;
-      }
-
-      setUploadProgress((p) => ({ ...p, completed: p.completed + 1 }));
-    }
-
-    // Signal the poller that no more ids are coming; it finishes draining and exits.
-    poller.done();
-
-    if (success) {
-      setUploadStatus({ type: 'success' });
+    if (getUploaderNameError(name)) return;
+    localStorage.setItem('uploader_name', name);
+    setShowNameModal(false);
+    const pending = pendingDropFilesRef.current;
+    if (pending && pending.length > 0) {
+      pendingDropFilesRef.current = null;
+      void uploadFiles(pending, name);
     } else {
-      setUploadStatus({ type: 'failed', message: `Failed to upload: ${failedName}` });
+      setTimeout(() => {
+        fileInputRef.current?.click();
+      }, 50);
     }
-    setIsUploading(false);
   };
 
   const onFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const filesList = e.target.files;
     if (!filesList || filesList.length === 0) return;
     const files = Array.from(filesList);
-    // Reset file input value so same selection triggers event next time
     e.target.value = '';
     await uploadFiles(files);
   };
 
-  // Drag-and-drop handlers
   const onDragEnter = (e: React.DragEvent) => {
     e.preventDefault();
     e.stopPropagation();
@@ -185,7 +269,7 @@ export function useUpload({ realKey, allowUpload, onAssetReady }: UseUploadArgs)
   const onDragLeave = (e: React.DragEvent) => {
     e.preventDefault();
     e.stopPropagation();
-    dragCounterRef.current--;
+    dragCounterRef.current = Math.max(0, dragCounterRef.current - 1);
     if (dragCounterRef.current === 0) {
       setIsDragOver(false);
     }
@@ -205,31 +289,26 @@ export function useUpload({ realKey, allowUpload, onAssetReady }: UseUploadArgs)
     const files = Array.from(e.dataTransfer.files);
     if (files.length === 0) return;
     const name = (localStorage.getItem('uploader_name') || '').trim();
-    if (!name) {
-      // No uploader name yet: stash the dropped files and prompt for a name.
-      // They'll be uploaded on confirm, so we don't lose this drop or pop the
-      // file picker.
+    if (getUploaderNameError(name)) {
       pendingDropFilesRef.current = files;
-      setUploaderName('');
+      setUploaderName(name);
       setShowNameModal(true);
       return;
     }
-    void uploadFiles(files);
+    void uploadFiles(files, name);
   };
 
   return {
-    // State
     isUploading,
     uploadProgress,
+    processingCount,
     uploadStatus,
+    failedCount: failedFiles.length,
     isDragOver,
     showNameModal,
-    // Shared with SettingsModal
     uploaderName,
     setUploaderName,
-    // Refs
     fileInputRef,
-    // Handlers
     triggerFileInput,
     handleCancelNameModal,
     onConfirmName,
@@ -238,5 +317,8 @@ export function useUpload({ realKey, allowUpload, onAssetReady }: UseUploadArgs)
     onDragLeave,
     onDragOver,
     onDrop,
+    cancelUpload,
+    retryFailed,
+    dismissUploadStatus,
   };
 }

@@ -1,16 +1,16 @@
 import { useState, useMemo } from 'react';
 import type { SafeAsset } from '../types/generated/SafeAsset';
 
+export type MediaTypeFilter = 'all' | 'IMAGE' | 'VIDEO';
+
 /**
- * Uploader-filter state derived from the full asset list: per-uploader counts,
- * the distinct sorted names, and the filtered asset view. `enabledUploaders`
- * is `null` until the user first narrows the set (null = show everything),
- * which is deliberately never persisted in the URL.
+ * Uploader + media-type filter state derived from the full asset list.
+ * `enabledUploaders` is `null` until narrowed (`null` = show all uploaders).
  */
 export function useUploaderFilter(assets: SafeAsset[]) {
   const [enabledUploaders, setEnabledUploaders] = useState<Set<string> | null>(null);
+  const [mediaTypeFilter, setMediaTypeFilter] = useState<MediaTypeFilter>('all');
 
-  // Compute uploader counts and distinct names from the full asset list
   const uploaderCounts = useMemo(() => {
     const counts = new Map<string, number>();
     for (const asset of assets) {
@@ -26,16 +26,34 @@ export function useUploaderFilter(assets: SafeAsset[]) {
 
   const hasMultipleUploaders = distinctUploaders.length >= 2;
 
-  const isFilterActive = enabledUploaders !== null && enabledUploaders.size < distinctUploaders.length;
+  const { hasPhotos, hasVideos } = useMemo(() => {
+    let photos = false;
+    let videos = false;
+    for (const a of assets) {
+      if (a.type === 'VIDEO') videos = true;
+      else photos = true;
+      if (photos && videos) break;
+    }
+    return { hasPhotos: photos, hasVideos: videos };
+  }, [assets]);
 
-  // Filtered assets based on uploader selection
+  const isUploaderFilterActive =
+    enabledUploaders !== null && enabledUploaders.size < distinctUploaders.length;
+  const isFilterActive = isUploaderFilterActive || mediaTypeFilter !== 'all';
+
   const filteredAssets = useMemo(() => {
-    if (!enabledUploaders) return assets;
+    if (!enabledUploaders && mediaTypeFilter === 'all') return assets;
     return assets.filter((a) => {
-      const name = a.uploaderName ?? 'Unknown';
-      return enabledUploaders.has(name);
+      if (mediaTypeFilter !== 'all' && a.type !== mediaTypeFilter) {
+        return false;
+      }
+      if (enabledUploaders) {
+        const name = a.uploaderName ?? 'Unknown';
+        if (!enabledUploaders.has(name)) return false;
+      }
+      return true;
     });
-  }, [assets, enabledUploaders]);
+  }, [assets, enabledUploaders, mediaTypeFilter]);
 
   const toggleUploader = (name: string) => {
     setEnabledUploaders((prev) => {
@@ -49,14 +67,25 @@ export function useUploaderFilter(assets: SafeAsset[]) {
     });
   };
 
+  const resetFilters = () => {
+    setEnabledUploaders(null);
+    setMediaTypeFilter('all');
+  };
+
   return {
     enabledUploaders,
     setEnabledUploaders,
+    mediaTypeFilter,
+    setMediaTypeFilter,
     uploaderCounts,
     distinctUploaders,
     hasMultipleUploaders,
+    hasPhotos,
+    hasVideos,
+    isUploaderFilterActive,
     isFilterActive,
     filteredAssets,
     toggleUploader,
+    resetFilters,
   };
 }

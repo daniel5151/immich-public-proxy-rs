@@ -1,3 +1,4 @@
+use crate::config::AppConfig;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use parking_lot::Mutex;
@@ -81,19 +82,6 @@ pub fn random_hex_128() -> String {
     out
 }
 
-/// Returns the configured `IPP_PUBLIC_BASE_URL` if set and non-empty.
-pub fn configured_public_base_url() -> Option<&'static str> {
-    static IPP_PUBLIC_BASE_URL_ENV: OnceLock<Option<String>> = OnceLock::new();
-    IPP_PUBLIC_BASE_URL_ENV
-        .get_or_init(|| {
-            std::env::var("IPP_PUBLIC_BASE_URL")
-                .ok()
-                .map(|v| v.trim().trim_end_matches('/').to_string())
-                .filter(|v| !v.is_empty())
-        })
-        .as_deref()
-}
-
 /// Extracts and validates the scheme from `X-Forwarded-Proto`, accepting only `"http"` or `"https"`.
 /// If a comma-separated list is present, inspects the leftmost hop.
 pub fn validated_forwarded_proto(headers: &HeaderMap) -> &'static str {
@@ -113,17 +101,11 @@ pub fn validated_forwarded_proto(headers: &HeaderMap) -> &'static str {
 }
 
 /// Determines whether the incoming request arrived over HTTPS.
-///
-/// 1. If `X-Forwarded-Proto` is present (e.g. set by Nginx), uses the validated leftmost hop.
-/// 2. Otherwise, checks if `IPP_PUBLIC_BASE_URL` is configured as `https://...` AND its
-///    authority matches the request's `Host` header (so local debugging over
-///    `http://127.0.0.1:3000` still works over plain HTTP even when `IPP_PUBLIC_BASE_URL`
-///    is set in `.env`).
-pub fn is_https_request(headers: &HeaderMap) -> bool {
+pub fn is_https_request(headers: &HeaderMap, configured_base_url: Option<&str>) -> bool {
     if headers.contains_key("x-forwarded-proto") {
         return validated_forwarded_proto(headers) == "https";
     }
-    if let Some(base) = configured_public_base_url() {
+    if let Some(base) = configured_base_url {
         if let Ok(uri) = base.parse::<axum::http::Uri>() {
             let is_https_base = uri
                 .scheme_str()
@@ -167,13 +149,11 @@ fn is_valid_host_header(host: &str) -> bool {
     if host.is_empty() || host.len() > 255 {
         return false;
     }
-    // Disallow whitespace, control chars, slashes, userinfo, query, fragment, quotes
     if host.bytes().any(|b| {
         b <= 0x20 || b >= 0x7F || matches!(b, b'/' | b'\\' | b'@' | b'?' | b'#' | b'"' | b'\'')
     }) {
         return false;
     }
-    // Must parse cleanly as an HTTP URI authority
     format!("http://{}", host)
         .parse::<axum::http::Uri>()
         .ok()
@@ -181,11 +161,14 @@ fn is_valid_host_header(host: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Resolves the public base URL (`https://example.com`) using `IPP_PUBLIC_BASE_URL`
+/// Resolves the public base URL (`https://example.com`) using `config.public_base_url`
 /// when configured, or validated `X-Forwarded-Proto` + `Host` headers otherwise.
-pub fn resolve_public_base_url(headers: &HeaderMap) -> Result<String, &'static str> {
-    if let Some(base) = configured_public_base_url() {
-        return Ok(base.to_string());
+pub fn resolve_public_base_url(
+    headers: &HeaderMap,
+    config: &AppConfig,
+) -> Result<String, &'static str> {
+    if let Some(ref base) = config.public_base_url {
+        return Ok(base.clone());
     }
 
     let host = headers
@@ -200,21 +183,18 @@ pub fn resolve_public_base_url(headers: &HeaderMap) -> Result<String, &'static s
 }
 
 /// Validates that the request origin matches the host and scheme, for CSRF protection.
-/// Returns true if the request passes the CSRF check (i.e., is same-origin).
-pub fn check_csrf(headers: &HeaderMap) -> bool {
-    // Prefer the Sec-Fetch-Site header (set by modern browsers, unforgeable)
+pub fn check_csrf(headers: &HeaderMap, configured_base_url: Option<&str>) -> bool {
     if let Some(site) = headers.get("sec-fetch-site") {
         return site == "same-origin";
     }
 
-    // Fallback: compare parsed Origin scheme + authority against expected scheme + Host
     let origin = headers
         .get(header::ORIGIN)
         .and_then(|v| v.to_str().ok());
     let host = headers
         .get(header::HOST)
         .and_then(|v| v.to_str().ok());
-    let expected_scheme = if is_https_request(headers) {
+    let expected_scheme = if is_https_request(headers, configured_base_url) {
         "https"
     } else {
         "http"
@@ -235,28 +215,12 @@ pub fn check_csrf(headers: &HeaderMap) -> bool {
             }
             Err(_) => false,
         },
-        // If neither header is present, deny by default
         _ => false,
     }
 }
 
-/// Returns whether reverse-proxy IP headers (`X-Real-IP`, `CF-Connecting-IP`,
-/// `X-Forwarded-For`) should be trusted (`IPP_TRUST_PROXY=1|true`). Defaults to `false`.
-pub fn trust_proxy_headers() -> bool {
-    static TRUST: OnceLock<bool> = OnceLock::new();
-    *TRUST.get_or_init(|| {
-        std::env::var("IPP_TRUST_PROXY")
-            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-            .unwrap_or(false)
-    })
-}
-
 /// Extracts the client IP address for per-IP rate limiting.
-///
-/// When `trust_proxy` is enabled (`IPP_TRUST_PROXY=1`), checks headers in anti-spoof order:
-/// `X-Real-IP` → `CF-Connecting-IP` → rightmost `X-Forwarded-For` entry → `peer`.
-/// When disabled (the default), ignores forwarded headers and returns `peer` directly.
-pub fn extract_client_ip_with_trust(headers: &HeaderMap, peer: IpAddr, trust_proxy: bool) -> IpAddr {
+pub fn extract_client_ip(headers: &HeaderMap, peer: IpAddr, trust_proxy: bool) -> IpAddr {
     if !trust_proxy {
         return peer;
     }
@@ -292,10 +256,6 @@ pub fn extract_client_ip_with_trust(headers: &HeaderMap, peer: IpAddr, trust_pro
     peer
 }
 
-pub fn extract_client_ip(headers: &HeaderMap, peer: IpAddr) -> IpAddr {
-    extract_client_ip_with_trust(headers, peer, trust_proxy_headers())
-}
-
 /// Bounded per-IP token-bucket rate limiter.
 pub struct RateLimiter {
     max_tokens: f64,
@@ -312,7 +272,6 @@ struct Bucket {
 
 impl RateLimiter {
     pub fn new(max_tokens: f64, refill_per_sec: f64, max_entries: usize) -> Self {
-        // An entry becomes stale once it has been idle long enough to fully refill (min 5 min).
         let full_refill_secs = (max_tokens / refill_per_sec).ceil() as u64;
         let stale_after = Duration::from_secs(full_refill_secs.max(300));
         Self {
@@ -352,7 +311,6 @@ impl RateLimiter {
         }
     }
 
-    /// Consumes 1 token for `ip`. Returns `Ok(())` if allowed, or `Err(retry_after_secs)` if limited.
     pub fn check(&self, ip: IpAddr) -> Result<(), u64> {
         self.check_at(ip, Instant::now())
     }
@@ -377,8 +335,6 @@ impl RateLimiter {
         }
     }
 
-    /// Non-consuming check: returns `Err(retry_after_secs)` only if `ip` is currently exhausted.
-    /// Allows valid share requests to proceed freely while blocking abusive scanners.
     pub fn check_blocked(&self, ip: IpAddr) -> Result<(), u64> {
         self.check_blocked_at(ip, Instant::now())
     }
@@ -398,7 +354,6 @@ impl RateLimiter {
         }
     }
 
-    /// Deducts 1 token from `ip` after a failed/invalid probe.
     pub fn penalize(&self, ip: IpAddr) {
         self.penalize_at(ip, Instant::now());
     }
@@ -415,19 +370,6 @@ impl RateLimiter {
         self.refill_bucket(bucket, now);
         bucket.tokens = (bucket.tokens - 1.0).max(0.0);
     }
-}
-
-/// Rate limiter for `POST /share/unlock`: burst 5, refill 1 token per 12s (~5 attempts/min).
-pub fn unlock_limiter() -> &'static RateLimiter {
-    static LIMITER: OnceLock<RateLimiter> = OnceLock::new();
-    LIMITER.get_or_init(|| RateLimiter::new(5.0, 1.0 / 12.0, 8192))
-}
-
-/// Failure-only rate limiter for invalid share key probes (`/api/share/{key}`, `/share/{key}`, `/s/{key}`):
-/// burst 20 misses, refill 1 token per 2s (~30 misses/min). Valid shares are never penalized.
-pub fn probe_limiter() -> &'static RateLimiter {
-    static LIMITER: OnceLock<RateLimiter> = OnceLock::new();
-    LIMITER.get_or_init(|| RateLimiter::new(20.0, 0.5, 8192))
 }
 
 #[cfg(test)]
@@ -505,12 +447,11 @@ mod tests {
     fn test_check_csrf_scheme_and_authority() {
         let mut h = HeaderMap::new();
         h.insert("sec-fetch-site", HeaderValue::from_static("same-origin"));
-        assert!(check_csrf(&h));
+        assert!(check_csrf(&h, None));
 
         h.insert("sec-fetch-site", HeaderValue::from_static("cross-site"));
-        assert!(!check_csrf(&h));
+        assert!(!check_csrf(&h, None));
 
-        // Origin fallback: matching scheme + host
         let mut h = HeaderMap::new();
         h.insert("host", HeaderValue::from_static("photos.example.com"));
         h.insert("x-forwarded-proto", HeaderValue::from_static("https"));
@@ -518,18 +459,16 @@ mod tests {
             "origin",
             HeaderValue::from_static("https://photos.example.com"),
         );
-        assert!(check_csrf(&h));
+        assert!(check_csrf(&h, None));
 
-        // Scheme mismatch (http origin against https host) must be rejected
         h.insert(
             "origin",
             HeaderValue::from_static("http://photos.example.com"),
         );
-        assert!(!check_csrf(&h));
+        assert!(!check_csrf(&h, None));
 
-        // Host mismatch must be rejected
         h.insert("origin", HeaderValue::from_static("https://evil.example.com"));
-        assert!(!check_csrf(&h));
+        assert!(!check_csrf(&h, None));
     }
 
     #[test]
@@ -542,33 +481,29 @@ mod tests {
             HeaderValue::from_static("1.1.1.1, 198.51.100.7"),
         );
 
-        // Untrusted proxy: ignores headers
-        assert_eq!(extract_client_ip_with_trust(&h, peer, false), peer);
+        assert_eq!(extract_client_ip(&h, peer, false), peer);
 
-        // Trusted proxy: prefers X-Real-IP
         assert_eq!(
-            extract_client_ip_with_trust(&h, peer, true),
+            extract_client_ip(&h, peer, true),
             IpAddr::V4(Ipv4Addr::new(203, 0, 113, 5))
         );
 
-        // Without X-Real-IP, uses rightmost X-Forwarded-For (anti-spoof)
         h.remove("x-real-ip");
         assert_eq!(
-            extract_client_ip_with_trust(&h, peer, true),
+            extract_client_ip(&h, peer, true),
             IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7))
         );
 
-        // CF-Connecting-IP wins over X-Forwarded-For
         h.insert("cf-connecting-ip", HeaderValue::from_static("2001:db8::1"));
         assert_eq!(
-            extract_client_ip_with_trust(&h, peer, true),
+            extract_client_ip(&h, peer, true),
             IpAddr::V6(Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1))
         );
     }
 
     #[test]
     fn test_rate_limiter_burst_refill_and_cap() {
-        let rl = RateLimiter::new(2.0, 0.5, 2); // burst 2, 1 token per 2s, max 2 IPs
+        let rl = RateLimiter::new(2.0, 0.5, 2);
         let ip1 = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
         let ip2 = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
         let ip3 = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 3));
@@ -578,12 +513,10 @@ mod tests {
         assert!(rl.check_at(ip1, t0).is_ok());
         assert!(rl.check_at(ip1, t0).is_err());
 
-        // After 2 seconds, 1 token has refilled
         let t1 = t0 + Duration::from_secs(2);
         assert!(rl.check_at(ip1, t1).is_ok());
         assert!(rl.check_at(ip1, t1).is_err());
 
-        // Max entries eviction keeps map bounded at 2
         assert!(rl.check_at(ip2, t1 + Duration::from_millis(1)).is_ok());
         assert!(rl.check_at(ip3, t1 + Duration::from_millis(2)).is_ok());
         assert!(rl.buckets.lock().len() <= 2);
@@ -595,7 +528,6 @@ mod tests {
         let ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 9));
         let t0 = Instant::now();
 
-        // Repeated check_blocked without penalize never exhausts bucket
         for _ in 0..10 {
             assert!(rl.check_blocked_at(ip, t0).is_ok());
         }

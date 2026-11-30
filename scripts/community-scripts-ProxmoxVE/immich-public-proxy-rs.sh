@@ -208,9 +208,8 @@ function install() {
   msg_info "Creating configuration"
   cat <<EOF >"$CONFIG_PATH"/.env
 IMMICH_URL=http://${DOMAIN}:2283
-LEPTOS_OUTPUT_NAME=immich-public-proxy-rs
-LEPTOS_SITE_ROOT=site
-LEPTOS_SITE_ADDR=0.0.0.0:${DEFAULT_PORT}
+IPP_SITE_ROOT=site
+IPP_BIND_ADDR=0.0.0.0:${DEFAULT_PORT}
 RUST_LOG=info
 EOF
   chmod 600 "$CONFIG_PATH"/.env

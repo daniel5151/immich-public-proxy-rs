@@ -2,4 +2,4 @@
 import type { SafeAlbum } from "./SafeAlbum";
 import type { SafeAsset } from "./SafeAsset";
 
-export type SafeSharedLink = { key: string, description: string | null, type: string | null, allowDownload: boolean | null, allowUpload: boolean | null, assets: Array<SafeAsset>, album: SafeAlbum | null, };
+export type SafeSharedLink = { key: string, description: string | null, type: string | null, allowDownload: boolean | null, allowUpload: boolean | null, showMetadata: boolean | null, assets: Array<SafeAsset>, album: SafeAlbum | null, };

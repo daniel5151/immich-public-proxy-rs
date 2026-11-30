@@ -1,27 +1,26 @@
-import { useState, useEffect, useRef, useMemo } from 'react';
+import { useState, useEffect, useRef, useMemo, useCallback } from 'react';
 import type { ShareDetails } from '../types/generated/ShareDetails';
 import type { SafeAsset } from '../types/generated/SafeAsset';
-import lightGallery from 'lightgallery';
 import { groupAssetsByDate } from '../lib/groupAssetsByDate';
+import { readSlideIdFromHash } from '../lib/format';
+import { getUploaderNameError } from '../lib/validation';
 import { DropOverlay } from '../components/DropOverlay';
 import { UploadToast } from '../components/UploadToast';
 import { NameModal } from '../components/NameModal';
 import { SettingsModal } from '../components/SettingsModal';
 import { GalleryGrid } from '../components/GalleryGrid';
-import { useLightGallery } from '../hooks/useLightGallery';
+import { GalleryLightbox } from '../components/GalleryLightbox';
 import { useUploaderFilter } from '../hooks/useUploaderFilter';
-import { useSelection } from '../hooks/useSelection';
+import { useSelection, submitAssetIdsDownload } from '../hooks/useSelection';
 import { useDateScrubber } from '../hooks/useDateScrubber';
 import { useUpload } from '../hooks/useUpload';
 import { useGalleryViewport } from '../hooks/useGalleryViewport';
 
-import 'lightgallery/css/lightgallery-bundle.css';
-
-type LightGallery = ReturnType<typeof lightGallery>;
-
 interface GalleryPageProps {
   details: ShareDetails;
 }
+
+type SortOrder = 'desc' | 'asc';
 
 export function GalleryPage({ details }: GalleryPageProps) {
   const { link } = details;
@@ -29,106 +28,115 @@ export function GalleryPage({ details }: GalleryPageProps) {
   const [assets, setAssets] = useState<SafeAsset[]>(() => link.assets);
   const allowDownload = link.allowDownload ?? false;
   const allowUpload = link.allowUpload ?? false;
+  const showMetadata = link.showMetadata ?? true;
 
-  const title = link.description || link.album?.albumName || (link.type === 'INDIVIDUAL' && assets.length === 1 ? (assets[0].originalFileName || 'Shared File') : 'Shared Files');
+  const defaultSort: SortOrder = link.album?.order === 'asc' ? 'asc' : 'desc';
+  const [sortOrder, setSortOrder] = useState<SortOrder>(defaultSort);
+
+  const title =
+    link.description ||
+    link.album?.albumName ||
+    (link.type === 'INDIVIDUAL' && assets.length === 1
+      ? assets[0].originalFileName || 'Shared File'
+      : 'Shared Files');
   const albumDescription = link.album?.description;
 
   const [showSettingsModal, setShowSettingsModal] = useState(false);
 
-  // Uploader filter: counts, distinct names, filtered view, and toggle.
+  // Sort assets when the viewer flips sort order (default order matches Immich's album config).
+  const sortedAssets = useMemo(() => {
+    if (sortOrder === defaultSort) return assets;
+    return [...assets].reverse();
+  }, [assets, sortOrder, defaultSort]);
+
+  // Uploader + media-type filter.
   const {
     enabledUploaders,
     setEnabledUploaders,
+    mediaTypeFilter,
+    setMediaTypeFilter,
     uploaderCounts,
     distinctUploaders,
     hasMultipleUploaders,
+    hasPhotos,
+    hasVideos,
+    isUploaderFilterActive,
     isFilterActive,
     filteredAssets,
     toggleUploader,
-  } = useUploaderFilter(assets);
+    resetFilters,
+  } = useUploaderFilter(sortedAssets);
 
-  // Multi-select state + handlers (single, shift-range, group, download URL).
+  // Multi-select state + POST-based bulk download (only active when allowDownload).
   const {
     selectedAssets,
     setSelectedAssets,
     onToggleAsset,
     getGroupSelectionStatus,
     onToggleGroup,
-    downloadSelectionUrl,
-  } = useSelection(filteredAssets, realKey);
+    downloadSelection,
+  } = useSelection(filteredAssets, realKey, allowDownload);
 
   const [isDownloading, setIsDownloading] = useState(false);
 
-  const lgRef = useRef<LightGallery | null>(null);
+  // Lightbox state: tracks active slide by asset ID (immune to live SSE insertions).
+  const [activeSlideId, setActiveSlideId] = useState<string | null>(() => {
+    const initial = readSlideIdFromHash();
+    return initial && link.assets.some((a) => a.id === initial) ? initial : null;
+  });
+  const lgOpenRef = useRef(activeSlideId !== null);
+  const pushedLightboxHistoryRef = useRef(false);
+
+  useEffect(() => {
+    lgOpenRef.current = activeSlideId !== null;
+  }, [activeSlideId]);
+
   const dateGroupRefs = useRef<Map<string, HTMLDivElement>>(new Map());
-  // Lightbox <-> gallery position sync. While the lightbox is open its slide
-  // hash (#lg=1&slide=<assetId>) is the single source of truth for position, so
-  // ?at is dropped; on close we write ?at from the slide last viewed and scroll
-  // the grid there, so the gallery position "comes along" out of the slideshow.
-  const lgOpenRef = useRef(false);
-  const currentSlideIdRef = useRef<string | null>(null);
-  // Remember which thumbnails have finished loading. The `loaded` class is
-  // applied imperatively in onLoad for the immediate paint, but className is
-  // React-controlled — so we must re-add it from here on every render, or a
-  // selection re-render would drop it and restart the shimmer over the image.
   const loadedAssetsRef = useRef<Set<string>>(new Set());
   const headerRef = useRef<HTMLDivElement | null>(null);
   const [headerHeight, setHeaderHeight] = useState(96);
-
-  // Live mirror of useUpload's isUploading, read by the viewport's lazy-load
-  // observer. Declared here (before both hooks) so the viewport hook can take it
-  // while useUpload — constructed after viewport because its onAssetReady sink
-  // needs viewport.setDisplayCount — writes it synchronously on each render.
   const isUploadingRef = useRef(false);
 
-  // Gallery viewport: the lazy-load render window (displayCount) plus all the
-  // scroll-position machinery layered on it (shared scroll primitive, far-jump
-  // resolver, ?at= restore, lazy-load observer, lightbox-exit grid jump).
   const viewport = useGalleryViewport({
     assets,
     filteredAssets,
     headerHeight,
     isUploadingRef,
   });
-  // Only the render window and the two JSX-bound refs are read directly here; the
-  // scroll primitives (scrollElementUnderHeader, pendingScrollRef,
-  // didRestoreScrollRef) are consumed by the scrubber/lightbox via `viewport`.
-  const { displayCount, setDisplayCount, galleryContainerRef, observerRef } = viewport;
+  const { displayCount, galleryContainerRef, observerRef, resetWindow, scrollToAssetId } = viewport;
 
-  // Insert a freshly-uploaded asset into the gallery in album order, then grow
-  // the lazy-load window by one so it's rendered. Owns setAssets/setDisplayCount,
-  // so it stays in the component and is handed to the upload hook as the sink for
-  // each ready asset.
-  const insertAndSortAsset = (newAsset: SafeAsset) => {
-    setAssets((prev) => {
-      if (prev.some((a) => a.id === newAsset.id)) return prev;
-      const next = [...prev, newAsset];
-      const order = details.link.album?.order;
-      if (order === 'asc') {
-        next.sort((a, b) => {
-          const ad = a.fileCreatedAt ? new Date(a.fileCreatedAt).getTime() : 0;
-          const bd = b.fileCreatedAt ? new Date(b.fileCreatedAt).getTime() : 0;
-          return ad - bd;
-        });
-      } else if (order === 'desc') {
-        next.sort((a, b) => {
-          const ad = a.fileCreatedAt ? new Date(a.fileCreatedAt).getTime() : 0;
-          const bd = b.fileCreatedAt ? new Date(b.fileCreatedAt).getTime() : 0;
-          return bd - ad;
-        });
-      }
-      return next;
-    });
-    viewport.setDisplayCount((c) => c + 1);
-  };
+  const insertAndSortAsset = useCallback(
+    (newAsset: SafeAsset) => {
+      setAssets((prev) => {
+        if (prev.some((a) => a.id === newAsset.id)) return prev;
+        const next = [...prev, newAsset];
+        const order = details.link.album?.order;
+        if (order === 'asc') {
+          next.sort((a, b) => {
+            const ad = a.fileCreatedAt ? new Date(a.fileCreatedAt).getTime() : 0;
+            const bd = b.fileCreatedAt ? new Date(b.fileCreatedAt).getTime() : 0;
+            return ad - bd;
+          });
+        } else if (order === 'desc') {
+          next.sort((a, b) => {
+            const ad = a.fileCreatedAt ? new Date(a.fileCreatedAt).getTime() : 0;
+            const bd = b.fileCreatedAt ? new Date(b.fileCreatedAt).getTime() : 0;
+            return bd - ad;
+          });
+        }
+        return next;
+      });
+      viewport.setDisplayCount((c) => c + 1);
+    },
+    [details.link.album?.order, viewport],
+  );
 
-  // Upload subsystem: progress/toast state, drag-and-drop, the uploader-name
-  // prompt modal, and the file-POST loop wired to the SSE/poll status watcher.
-  // `uploaderName`/`setUploaderName` are also consumed by the SettingsModal.
   const {
     isUploading,
     uploadProgress,
+    processingCount,
     uploadStatus,
+    failedCount,
     isDragOver,
     showNameModal,
     uploaderName,
@@ -142,20 +150,99 @@ export function GalleryPage({ details }: GalleryPageProps) {
     onDragLeave,
     onDragOver,
     onDrop,
+    cancelUpload,
+    retryFailed,
+    dismissUploadStatus,
   } = useUpload({ realKey, allowUpload, onAssetReady: insertAndSortAsset });
 
-  // Bridge isUploading into a ref so the viewport's lazy-load observer can read
-  // the live value at intersection time. The viewport hook is constructed
-  // *before* useUpload (its onAssetReady sink needs viewport.setDisplayCount),
-  // so it can't take isUploading as a value; the ref breaks that ordering cycle.
-  isUploadingRef.current = isUploading;
+  useEffect(() => {
+    isUploadingRef.current = isUploading;
+  }, [isUploading]);
 
-  // CSP compliance: error boundary for missing thumbnails
+  // Lightbox open / slide-change / close + Android hardware/gesture Back button sync.
+  const openLightbox = useCallback((assetId: string) => {
+    setActiveSlideId(assetId);
+    try {
+      const url = new URL(window.location.href);
+      url.searchParams.delete('at');
+      url.hash = `slide=${encodeURIComponent(assetId)}`;
+      history.pushState({ ippLightbox: true }, '', url.pathname + url.search + url.hash);
+      pushedLightboxHistoryRef.current = true;
+    } catch {
+      /* ignore */
+    }
+  }, []);
+
+  const handleActiveAssetChange = useCallback((assetId: string | null) => {
+    setActiveSlideId(assetId);
+    if (!assetId) return;
+    try {
+      const url = new URL(window.location.href);
+      url.searchParams.delete('at');
+      url.hash = `slide=${encodeURIComponent(assetId)}`;
+      history.replaceState(history.state, '', url.pathname + url.search + url.hash);
+    } catch {
+      /* ignore */
+    }
+  }, []);
+
+  const finishLightboxClose = useCallback(
+    (lastAssetId: string | null) => {
+      setActiveSlideId(null);
+      if (!lastAssetId) return;
+      try {
+        const url = new URL(window.location.href);
+        url.hash = '';
+        const idx = filteredAssets.findIndex((a) => a.id === lastAssetId);
+        if (idx > 0) {
+          url.searchParams.set('at', lastAssetId);
+        } else {
+          url.searchParams.delete('at');
+        }
+        history.replaceState(history.state, '', url.pathname + url.search);
+      } catch {
+        /* ignore */
+      }
+      scrollToAssetId(lastAssetId);
+    },
+    [filteredAssets, scrollToAssetId],
+  );
+
+  const handleLightboxClose = useCallback(
+    (lastAssetId: string | null) => {
+      if (pushedLightboxHistoryRef.current) {
+        pushedLightboxHistoryRef.current = false;
+        // Pop the entry pushed by openLightbox, then sync `?at=` and scroll.
+        history.back();
+        setTimeout(() => finishLightboxClose(lastAssetId), 0);
+      } else {
+        finishLightboxClose(lastAssetId);
+      }
+    },
+    [finishLightboxClose],
+  );
+
+  useEffect(() => {
+    const onPopState = () => {
+      const hashId = readSlideIdFromHash();
+      if (!hashId && lgOpenRef.current) {
+        const last = activeSlideId;
+        pushedLightboxHistoryRef.current = false;
+        finishLightboxClose(last);
+      } else if (hashId && filteredAssets.some((a) => a.id === hashId)) {
+        setActiveSlideId(hashId);
+      }
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, [activeSlideId, filteredAssets, finishLightboxClose]);
+
+  // CSP compliance: error boundary for missing thumbnails.
   useEffect(() => {
     const handleError = (e: ErrorEvent) => {
       const target = e.target as HTMLElement;
       if (target.tagName === 'IMG') {
-        const item = target.closest('.gallery-item');
+        const item = target.closest('.tile-wrapper');
         if (item) item.classList.add('thumb-error');
       }
     };
@@ -163,35 +250,37 @@ export function GalleryPage({ details }: GalleryPageProps) {
     return () => window.removeEventListener('error', handleError, true);
   }, []);
 
-  // Keyboard navigation
+  // Keyboard shortcuts (Escape clears selection, Ctrl/Cmd+A selects all filtered when downloads allowed).
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      // Don't intercept when typing in inputs
+      if (lgOpenRef.current || showSettingsModal || showNameModal) return;
       const tag = (e.target as HTMLElement).tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA') return;
 
-      // Escape: clear selection
       if (e.key === 'Escape' && selectedAssets.size > 0) {
         e.preventDefault();
         setSelectedAssets(new Set());
       }
 
-      // Ctrl/Cmd+A: select all visible
-      if ((e.ctrlKey || e.metaKey) && e.key === 'a') {
+      if (allowDownload && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a') {
         e.preventDefault();
-        const visibleIds = filteredAssets.slice(0, displayCount).map(a => a.id);
-        setSelectedAssets(new Set(visibleIds));
+        setSelectedAssets(new Set(filteredAssets.map((a) => a.id)));
       }
     };
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [selectedAssets.size, filteredAssets, displayCount, setSelectedAssets]);
+  }, [
+    allowDownload,
+    filteredAssets,
+    selectedAssets.size,
+    setSelectedAssets,
+    showNameModal,
+    showSettingsModal,
+  ]);
 
-  // Group filteredAssets by date
   const groups = useMemo(() => groupAssetsByDate(filteredAssets), [filteredAssets]);
 
-  // Album stats
   const albumStats = useMemo(() => {
     let photos = 0;
     let videos = 0;
@@ -205,10 +294,6 @@ export function GalleryPage({ details }: GalleryPageProps) {
     return parts.join(' · ');
   }, [filteredAssets]);
 
-  // Measure the real header height (it wraps to two rows on mobile, and its box
-  // includes the safe-area inset padding) and publish it as a CSS variable so
-  // every layout offset — gallery padding, sticky date headers, scrubber — is
-  // driven off one source of truth instead of hard-coded magic numbers.
   useEffect(() => {
     const measure = () => {
       const h = headerRef.current?.offsetHeight ?? 96;
@@ -225,11 +310,6 @@ export function GalleryPage({ details }: GalleryPageProps) {
     };
   }, []);
 
-  // Date scrubber: dimensions, proportional bar, scroll-driven indicator (with
-  // the bottom tail sweep), ?at= URL persistence, and drag-to-scrub. Shares the
-  // page-level scroll primitives (scrollElementUnderHeader, pendingScrollRef,
-  // headerHeight, displayCount, the gallery/date-group refs, and the
-  // lightbox/restore guards), so they're passed in.
   const {
     scrubberRef,
     scrubberTop,
@@ -253,41 +333,26 @@ export function GalleryPage({ details }: GalleryPageProps) {
     lgOpenRef,
   });
 
-  // Reset displayCount when filter changes. Skip the initial mount run so a
-  // deep-linked slide (e.g. #lg=1&slide=61) keeps the larger displayCount the
-  // initializer computed — otherwise we'd clobber it back to 40 before
-  // lightGallery builds its dynamicEl, and lgHash would open an out-of-range
-  // slide and crash.
+  // Reset display window when filters or sort order change (skip initial mount).
   const didMountFilterResetRef = useRef(false);
   useEffect(() => {
     if (!didMountFilterResetRef.current) {
       didMountFilterResetRef.current = true;
       return;
     }
-    setDisplayCount(Math.min(40, filteredAssets.length));
-    // A tail anchor captured under the old filter is meaningless for the new
-    // (differently sized) list; clear it so the indicator re-derives cleanly.
+    resetWindow();
     resetTailAnchor();
-  }, [enabledUploaders]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [enabledUploaders, mediaTypeFilter, sortOrder]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // lightGallery instance + lazy filmstrip + slideshow<->grid sync.
-  useLightGallery({
-    filteredAssets,
-    realKey,
-    allowDownload,
-    viewport,
-    lgRef,
-    lgOpenRef,
-    currentSlideIdRef,
-  });
-
-  // Toggles and selection behaviors
-  // Reset the download-all button once the download has actually kicked off or
-  // the user dismissed the browser's save dialog. We can't observe an <a>-driven
-  // download directly, so we reset on the next window focus (fires when a save
-  // dialog is confirmed/cancelled) with a short timeout fallback for browsers
-  // that download in the background without stealing focus.
-  const handleDownloadAll = () => {
+  const handleDownloadAll = (e: React.MouseEvent<HTMLAnchorElement>) => {
+    if (isFilterActive && filteredAssets.length > 0) {
+      // Download only the currently filtered subset via POST.
+      e.preventDefault();
+      submitAssetIdsDownload(
+        realKey,
+        filteredAssets.map((a) => a.id),
+      );
+    }
     setIsDownloading(true);
     let done = false;
     const finish = () => {
@@ -301,21 +366,17 @@ export function GalleryPage({ details }: GalleryPageProps) {
     window.addEventListener('focus', finish);
   };
 
-  // Settings modal open handler
   const openSettings = () => {
-    // Initialize enabled uploaders on first open if multiple uploaders exist
     if (enabledUploaders === null && hasMultipleUploaders) {
       setEnabledUploaders(new Set(distinctUploaders));
     }
-    // Sync uploader name from localStorage
     setUploaderName(localStorage.getItem('uploader_name') || '');
     setShowSettingsModal(true);
   };
 
   const closeSettings = () => {
-    // Save uploader name on close
     const name = uploaderName.trim();
-    if (name) {
+    if (name && !getUploaderNameError(name)) {
       localStorage.setItem('uploader_name', name);
     }
     setShowSettingsModal(false);
@@ -323,8 +384,13 @@ export function GalleryPage({ details }: GalleryPageProps) {
 
   const handleSettingsNameBlur = () => {
     const name = uploaderName.trim();
-    if (name) localStorage.setItem('uploader_name', name);
+    if (name && !getUploaderNameError(name)) {
+      localStorage.setItem('uploader_name', name);
+    }
   };
+
+  const showControlsBar =
+    assets.length > 0 && ((hasPhotos && hasVideos) || assets.length > 1 || isUploaderFilterActive);
 
   return (
     <div
@@ -336,21 +402,46 @@ export function GalleryPage({ details }: GalleryPageProps) {
     >
       <title>{title}</title>
 
-      {/* Drag-and-drop overlay */}
       <DropOverlay visible={isDragOver} />
 
-      {/* Selection floating bar */}
-      <div id="selection-bar" className={selectedAssets.size > 0 ? 'active' : ''}>
-        <button className="icon-btn" onClick={() => setSelectedAssets(new Set())}>
-          ✕
-        </button>
-        <div className="selection-count">{selectedAssets.size} selected</div>
-        <div className="selection-actions">
-          <a className="icon-btn" href={downloadSelectionUrl()} title="Download selection">
-            ↓
-          </a>
+      {/* Selection floating bar (only when downloads are allowed) */}
+      {allowDownload && (
+        <div id="selection-bar" className={selectedAssets.size > 0 ? 'active' : ''}>
+          <button
+            type="button"
+            className="icon-btn"
+            aria-label="Clear selection"
+            onClick={() => setSelectedAssets(new Set())}
+          >
+            ✕
+          </button>
+          <div className="selection-count">{selectedAssets.size} selected</div>
+          <div className="selection-actions">
+            {selectedAssets.size < filteredAssets.length && (
+              <button
+                type="button"
+                className="selection-text-btn"
+                onClick={() => setSelectedAssets(new Set(filteredAssets.map((a) => a.id)))}
+              >
+                Select all ({filteredAssets.length})
+              </button>
+            )}
+            <button
+              type="button"
+              className="icon-btn"
+              title="Download selection"
+              aria-label="Download selection"
+              onClick={downloadSelection}
+            >
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                <polyline points="7 10 12 15 17 10" />
+                <line x1="12" y1="15" x2="12" y2="3" />
+              </svg>
+            </button>
+          </div>
         </div>
-      </div>
+      )}
 
       {/* Main Header */}
       <div id="header" ref={headerRef}>
@@ -359,6 +450,7 @@ export function GalleryPage({ details }: GalleryPageProps) {
           {allowUpload && (
             <div id="upload-action">
               <button
+                type="button"
                 className={isUploading ? 'header-btn disabled' : 'header-btn'}
                 disabled={isUploading}
                 onClick={triggerFileInput}
@@ -376,11 +468,11 @@ export function GalleryPage({ details }: GalleryPageProps) {
               />
             </div>
           )}
-          {allowDownload && (
+          {allowDownload && filteredAssets.length > 0 && (
             <div id="download-all">
               <a
                 href={`/share/${realKey}/download`}
-                title="Download all"
+                title={isFilterActive ? `Download ${filteredAssets.length} filtered` : 'Download all'}
                 className={`header-btn ${isDownloading ? 'disabled' : ''}`}
                 onClick={handleDownloadAll}
               >
@@ -389,14 +481,22 @@ export function GalleryPage({ details }: GalleryPageProps) {
                 ) : (
                   <img src="/images/align-bottom-svgrepo-com.svg" alt="" className="header-icon" />
                 )}
-                <span>{isDownloading ? 'Preparing…' : 'Download all'}</span>
+                <span>
+                  {isDownloading
+                    ? 'Preparing…'
+                    : isFilterActive
+                      ? `Download (${filteredAssets.length})`
+                      : 'Download all'}
+                </span>
               </a>
             </div>
           )}
           {(allowUpload || hasMultipleUploaders) && (
             <button
+              type="button"
               onClick={openSettings}
               title="Settings"
+              aria-label="Settings"
               className="header-btn-circle"
               style={{ position: 'relative' }}
             >
@@ -410,10 +510,10 @@ export function GalleryPage({ details }: GalleryPageProps) {
                 strokeLinejoin="round"
                 className="header-icon"
               >
-                <circle cx="12" cy="12" r="3"></circle>
-                <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
+                <circle cx="12" cy="12" r="3" />
+                <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
               </svg>
-              {isFilterActive && <span className="filter-dot" />}
+              {isUploaderFilterActive && <span className="filter-dot" />}
             </button>
           )}
         </div>
@@ -425,76 +525,189 @@ export function GalleryPage({ details }: GalleryPageProps) {
         </div>
       )}
 
-      {albumStats && (
-        <div className="album-stats">{albumStats}</div>
+      {/* Stats + compact filter/sort toolbar */}
+      {(albumStats || showControlsBar) && (
+        <div className="gallery-toolbar">
+          {albumStats && <div className="album-stats">{albumStats}</div>}
+          {showControlsBar && (
+            <div className="gallery-controls">
+              {hasPhotos && hasVideos && (
+                <div className="segmented-control" role="group" aria-label="Filter by media type">
+                  {(['all', 'IMAGE', 'VIDEO'] as const).map((kind) => (
+                    <button
+                      key={kind}
+                      type="button"
+                      className={`seg-btn ${mediaTypeFilter === kind ? 'active' : ''}`}
+                      onClick={() => setMediaTypeFilter(kind)}
+                    >
+                      {kind === 'all' ? 'All' : kind === 'IMAGE' ? 'Photos' : 'Videos'}
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              {assets.length > 1 && (
+                <button
+                  type="button"
+                  className="chip-btn"
+                  title="Toggle sort order"
+                  onClick={() => setSortOrder((o) => (o === 'desc' ? 'asc' : 'desc'))}
+                >
+                  {sortOrder === 'desc' ? '↓ Newest' : '↑ Oldest'}
+                </button>
+              )}
+
+              {isUploaderFilterActive && enabledUploaders && (
+                <button
+                  type="button"
+                  className="chip-btn chip-active"
+                  onClick={openSettings}
+                  title="Edit uploader filter"
+                >
+                  <span>
+                    Uploaders: {enabledUploaders.size}/{distinctUploaders.length}
+                  </span>
+                  <span
+                    className="chip-clear"
+                    role="button"
+                    tabIndex={0}
+                    aria-label="Clear uploader filter"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setEnabledUploaders(null);
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.stopPropagation();
+                        setEnabledUploaders(null);
+                      }
+                    }}
+                  >
+                    ✕
+                  </span>
+                </button>
+              )}
+            </div>
+          )}
+        </div>
       )}
 
-      {/* LightGallery Grid container */}
-      <GalleryGrid
-        containerRef={galleryContainerRef}
-        groups={groups}
-        displayCount={displayCount}
+      {/* Empty states */}
+      {filteredAssets.length === 0 ? (
+        <div className="empty-state">
+          {assets.length === 0 ? (
+            <>
+              <p className="empty-state-title">This album is empty</p>
+              {allowUpload && (
+                <button type="button" className="modal-btn-confirm" onClick={triggerFileInput}>
+                  Upload photos or videos
+                </button>
+              )}
+            </>
+          ) : (
+            <>
+              <p className="empty-state-title">No items match the current filter</p>
+              <button type="button" className="header-btn" onClick={resetFilters}>
+                Reset filters
+              </button>
+            </>
+          )}
+        </div>
+      ) : (
+        <GalleryGrid
+          containerRef={galleryContainerRef}
+          groups={groups}
+          displayCount={displayCount}
+          realKey={realKey}
+          allowDownload={allowDownload}
+          showUploaderBadges={hasMultipleUploaders}
+          selectedAssets={selectedAssets}
+          loadedAssetsRef={loadedAssetsRef}
+          dateGroupRefs={dateGroupRefs}
+          getGroupSelectionStatus={getGroupSelectionStatus}
+          onToggleGroup={onToggleGroup}
+          onToggleAsset={onToggleAsset}
+          onOpenAsset={openLightbox}
+        />
+      )}
+
+      {/* React-native Lightbox */}
+      <GalleryLightbox
+        assets={filteredAssets}
         realKey={realKey}
-        selectedAssets={selectedAssets}
-        loadedAssetsRef={loadedAssetsRef}
-        dateGroupRefs={dateGroupRefs}
-        getGroupSelectionStatus={getGroupSelectionStatus}
-        onToggleGroup={onToggleGroup}
-        onToggleAsset={onToggleAsset}
+        allowDownload={allowDownload}
+        showMetadata={showMetadata}
+        showUploaderBadges={hasMultipleUploaders}
+        activeAssetId={activeSlideId}
+        onActiveAssetChange={handleActiveAssetChange}
+        onClose={handleLightboxClose}
       />
 
-      {/* Date scrubber — proportional, full-height (immich-style) */}
+      {/* Proportional Date Scrubber */}
       {groups.length > 1 && scrubberHeight > 0 && (
         <div
           ref={scrubberRef}
           className={`date-scrubber ${isScrubbing ? 'scrubbing' : ''}`}
-          style={{ top: `${scrubberTop}px`, height: `${scrubberHeight}px`, paddingTop: SCRUBBER_PAD, paddingBottom: SCRUBBER_PAD }}
-          onMouseDown={(e) => { e.preventDefault(); setIsScrubbing(true); scrubToClientY(e.clientY); }}
+          style={{
+            top: `${scrubberTop}px`,
+            height: `${scrubberHeight}px`,
+            paddingTop: SCRUBBER_PAD,
+            paddingBottom: SCRUBBER_PAD,
+          }}
+          onMouseDown={(e) => {
+            e.preventDefault();
+            setIsScrubbing(true);
+            scrubToClientY(e.clientY);
+          }}
           onTouchStart={(e) => {
-            if (e.touches.length > 0) { setIsScrubbing(true); scrubToClientY(e.touches[0].clientY); }
+            if (e.touches.length > 0) {
+              setIsScrubbing(true);
+              scrubToClientY(e.touches[0].clientY);
+            }
           }}
         >
-          {/* Floating date label that follows the cursor while scrubbing */}
           {isScrubbing && scrubLabel && (
             <div className="scrubber-bubble" style={{ top: `${scrubY}px` }}>
               {scrubLabel}
             </div>
           )}
 
-          {/* Active scroll-position indicator line */}
           {!isScrubbing && activeDateLabel && (
             <div className="scrubber-indicator" style={{ top: `${activeIndicatorY}px` }} />
           )}
 
-          {/* Proportional segments with decimated dots + year labels */}
           {scrubberSegments.map((seg) => (
             <div
               key={seg.label}
               className="scrubber-segment"
               style={{ height: `${seg.height}px` }}
             >
-              {seg.hasLabel && (
-                <span className="scrubber-year">{seg.year}</span>
-              )}
+              {seg.hasLabel && <span className="scrubber-year">{seg.year}</span>}
               {seg.hasDot && <span className="scrubber-dot" />}
             </div>
           ))}
         </div>
       )}
 
-      <div id="loading-observer" ref={observerRef} style={{ height: '1px', width: '100%' }}></div>
+      <div id="loading-observer" ref={observerRef} style={{ height: '1px', width: '100%' }} />
 
-      {/* Loading spinners / status logs */}
       {(displayCount < filteredAssets.length || isUploading) && (
         <div id="loading-spinner">
-          <span className="loader"></span>
+          <span className="loader" />
         </div>
       )}
 
-      {/* Upload toast notifications */}
-      <UploadToast isUploading={isUploading} uploadProgress={uploadProgress} uploadStatus={uploadStatus} />
+      <UploadToast
+        isUploading={isUploading}
+        uploadProgress={uploadProgress}
+        processingCount={processingCount}
+        uploadStatus={uploadStatus}
+        failedCount={failedCount}
+        onCancel={cancelUpload}
+        onRetryFailed={retryFailed}
+        onDismiss={dismissUploadStatus}
+      />
 
-      {/* Upload name prompt modal (for upload button flow) */}
       {showNameModal && (
         <NameModal
           uploaderName={uploaderName}
@@ -504,7 +717,6 @@ export function GalleryPage({ details }: GalleryPageProps) {
         />
       )}
 
-      {/* Unified Settings modal */}
       {showSettingsModal && (
         <SettingsModal
           hasMultipleUploaders={hasMultipleUploaders}
