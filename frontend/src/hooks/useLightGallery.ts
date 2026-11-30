@@ -275,6 +275,11 @@ export function useLightGallery({
     };
     const onLgAfterOpen = () => {
       lgOpenRef.current = true;
+      // lightGallery hardcodes target="_blank" on its download anchor, which
+      // causes iOS Safari to open a new tab instead of triggering an in-place
+      // download. The backend already serves /original with
+      // Content-Disposition: attachment, so same-tab navigation downloads cleanly.
+      document.querySelector('.lg-download')?.removeAttribute('target');
       // The filmstrip DOM is now visible; start lazily filling its thumbnails.
       // Retry on the next frame in case the strip isn't queryable yet this tick.
       ensureThumbObserver();
