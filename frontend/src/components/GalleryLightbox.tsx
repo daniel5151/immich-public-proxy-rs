@@ -24,6 +24,8 @@ interface GalleryLightboxProps {
   activeAssetId: string | null;
   onActiveAssetChange: (assetId: string | null) => void;
   onClose: (lastAssetId: string | null) => void;
+  /** Optional mobile Web Share handler so single-item saves land straight in Photos. */
+  onMobileDownload?: (asset: SafeAsset) => void;
 }
 
 /**
@@ -43,6 +45,7 @@ export function GalleryLightbox({
   activeAssetId,
   onActiveAssetChange,
   onClose,
+  onMobileDownload,
 }: GalleryLightboxProps) {
   const [isMobile, setIsMobile] = useState(() =>
     typeof window !== 'undefined' ? window.matchMedia('(max-width: 640px)').matches : false,
@@ -189,28 +192,47 @@ export function GalleryLightbox({
     }
 
     if (allowDownload && currentAsset?.downloadUrl) {
-      // No target="_blank": backend sends Content-Disposition: attachment so
-      // iOS Safari & Android Chrome download cleanly in-place.
-      btns.push(
-        <a
-          key="download"
-          href={currentAsset.downloadUrl}
-          className="yarl__button ipp-lb-btn"
-          title="Download original"
-          aria-label="Download original"
-        >
-          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
-            <polyline points="7 10 12 15 17 10" />
-            <line x1="12" y1="15" x2="12" y2="3" />
-          </svg>
-        </a>,
-      );
+      if (onMobileDownload) {
+        btns.push(
+          <button
+            key="download"
+            type="button"
+            className="yarl__button ipp-lb-btn"
+            title="Save to Photos"
+            aria-label="Save to Photos"
+            onClick={() => onMobileDownload(currentAsset)}
+          >
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+              <polyline points="7 10 12 15 17 10" />
+              <line x1="12" y1="15" x2="12" y2="3" />
+            </svg>
+          </button>,
+        );
+      } else {
+        // No target="_blank": backend sends Content-Disposition: attachment so
+        // desktop & mobile browsers download cleanly in-place.
+        btns.push(
+          <a
+            key="download"
+            href={currentAsset.downloadUrl}
+            className="yarl__button ipp-lb-btn"
+            title="Download original"
+            aria-label="Download original"
+          >
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+              <polyline points="7 10 12 15 17 10" />
+              <line x1="12" y1="15" x2="12" y2="3" />
+            </svg>
+          </a>,
+        );
+      }
     }
 
     btns.push('close');
     return btns;
-  }, [allowDownload, copied, currentAsset, handleCopyLink, hasInfo, showInfo]);
+  }, [allowDownload, copied, currentAsset, handleCopyLink, hasInfo, onMobileDownload, showInfo]);
 
   return (
     <Lightbox

@@ -1268,7 +1268,7 @@ body.selection-mode .tile-selector {
     background: rgba(0, 0, 0, 0.6);
     -webkit-backdrop-filter: blur(16px);
     backdrop-filter: blur(16px);
-    z-index: 1000;
+    z-index: 10050;
     display: flex;
     align-items: center;
     justify-content: center;
@@ -1483,4 +1483,127 @@ body.selection-mode .tile-selector {
     border-radius: 50%;
     background: #4a90d9;
     pointer-events: none;
+}
+
+/* iOS in-app browser slim escape banner */
+.inapp-banner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin: 0.5rem 1rem 0;
+    padding: 0.55rem 0.85rem;
+    border-radius: 10px;
+    background: rgba(59, 130, 246, 0.14);
+    border: 1px solid rgba(59, 130, 246, 0.32);
+    font-size: 0.82rem;
+    color: rgba(255, 255, 255, 0.88);
+    line-height: 1.35;
+}
+
+.inapp-banner-text {
+    flex: 1;
+    min-width: 0;
+}
+
+.inapp-banner-link {
+    background: none;
+    border: none;
+    padding: 0;
+    color: #93c5fd;
+    font-weight: 600;
+    font-size: inherit;
+    text-decoration: underline;
+    cursor: pointer;
+}
+
+.inapp-banner-close {
+    background: transparent;
+    border: none;
+    color: rgba(255, 255, 255, 0.6);
+    cursor: pointer;
+    padding: 4px;
+    font-size: 0.85rem;
+    line-height: 1;
+    flex-shrink: 0;
+}
+
+/* Save to Photos & Open-in-Safari modals */
+.save-modal {
+    max-width: 390px;
+}
+
+.save-progress-track {
+    width: 100%;
+    height: 6px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.12);
+    overflow: hidden;
+    margin-bottom: 1.25rem;
+}
+
+.save-progress-fill {
+    height: 100%;
+    background: var(--accent-color);
+    border-radius: 999px;
+    transition: width 0.2s ease;
+}
+
+.save-primary-btn {
+    display: block;
+    width: 100%;
+    box-sizing: border-box;
+    text-align: center;
+    text-decoration: none;
+    padding: 12px 20px;
+    font-size: 1rem;
+    margin-bottom: 1rem;
+}
+
+.save-modal-error {
+    margin-bottom: 1rem;
+}
+
+.save-secondary-actions {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding-top: 4px;
+}
+
+.save-cancel-link {
+    color: rgba(255, 255, 255, 0.55);
+}
+
+.open-browser-tip {
+    margin: 0 0 1.25rem;
+    font-size: 0.82rem;
+    color: rgba(255, 255, 255, 0.58);
+    line-height: 1.45;
+}
+
+/* iOS Safari ZIP download hint toast */
+.download-hint-toast {
+    position: fixed;
+    bottom: calc(1.5rem + env(safe-area-inset-bottom, 0px));
+    left: 50%;
+    transform: translateX(-50%);
+    z-index: 2100;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 11px 16px;
+    max-width: calc(100vw - 2rem);
+    background: rgba(24, 24, 28, 0.95);
+    -webkit-backdrop-filter: blur(12px);
+    backdrop-filter: blur(12px);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    border-left: 4px solid var(--accent-color);
+    border-radius: 10px;
+    box-shadow: 0 6px 24px rgba(0, 0, 0, 0.55);
+    color: #fff;
+    font-size: 0.88rem;
+    font-weight: 500;
+    animation: toastFadeIn 0.25s ease;
 }

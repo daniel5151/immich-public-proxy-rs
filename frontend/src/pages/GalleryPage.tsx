@@ -4,10 +4,20 @@ import type { SafeAsset } from '../types/generated/SafeAsset';
 import { groupAssetsByDate } from '../lib/groupAssetsByDate';
 import { readSlideIdFromHash } from '../lib/format';
 import { getUploaderNameError } from '../lib/validation';
+import {
+  buildSafariEscapeUrl,
+  detectInAppBrowser,
+  isIOS,
+  isIOSInAppBrowser,
+  isMobileBrowser,
+  supportsFileShare,
+} from '../lib/platform';
 import { DropOverlay } from '../components/DropOverlay';
 import { UploadToast } from '../components/UploadToast';
 import { NameModal } from '../components/NameModal';
 import { SettingsModal } from '../components/SettingsModal';
+import { SavePhotosModal } from '../components/SavePhotosModal';
+import { OpenInBrowserModal } from '../components/OpenInBrowserModal';
 import { GalleryGrid } from '../components/GalleryGrid';
 import { GalleryLightbox } from '../components/GalleryLightbox';
 import { useUploaderFilter } from '../hooks/useUploaderFilter';
@@ -19,6 +29,7 @@ import {
 import { useDateScrubber } from '../hooks/useDateScrubber';
 import { useUpload } from '../hooks/useUpload';
 import { useGalleryViewport } from '../hooks/useGalleryViewport';
+import { useMobileSave, MOBILE_SHARE_MAX_ITEMS } from '../hooks/useMobileSave';
 
 interface GalleryPageProps {
   details: ShareDetails;
@@ -83,6 +94,29 @@ export function GalleryPage({ details }: GalleryPageProps) {
   } = useSelection(filteredAssets, realKey, allowDownload);
 
   const [isDownloading, setIsDownloading] = useState(false);
+  const [downloadHint, setDownloadHint] = useState<string | null>(null);
+  const [showOpenInBrowserModal, setShowOpenInBrowserModal] = useState(false);
+  const [inAppBannerDismissed, setInAppBannerDismissed] = useState(() => {
+    try {
+      return sessionStorage.getItem('ipp_inapp_banner_dismissed') === '1';
+    } catch {
+      return false;
+    }
+  });
+
+  const iosDevice = useMemo(() => isIOS(), []);
+  const inAppBrowserName = useMemo(() => detectInAppBrowser(), []);
+  const inIOSInApp = useMemo(() => isIOSInAppBrowser(), []);
+  const safariEscapeUrl = useMemo(() => buildSafariEscapeUrl(), []);
+  const canUseMobileSave = useMemo(() => isMobileBrowser() && supportsFileShare(), []);
+
+  const mobileSave = useMobileSave(realKey);
+
+  useEffect(() => {
+    if (!downloadHint) return;
+    const id = setTimeout(() => setDownloadHint(null), 6500);
+    return () => clearTimeout(id);
+  }, [downloadHint]);
 
   // Lightbox state: tracks active slide by asset ID (immune to live SSE insertions).
   const [activeSlideId, setActiveSlideId] = useState<string | null>(() => {
@@ -258,7 +292,15 @@ export function GalleryPage({ details }: GalleryPageProps) {
   // Keyboard shortcuts (Escape clears selection, Ctrl/Cmd+A selects all filtered when downloads allowed).
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (lgOpenRef.current || showSettingsModal || showNameModal) return;
+      if (
+        lgOpenRef.current ||
+        showSettingsModal ||
+        showNameModal ||
+        showOpenInBrowserModal ||
+        mobileSave.state.phase !== 'idle'
+      ) {
+        return;
+      }
       const tag = (e.target as HTMLElement).tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA') return;
 
@@ -281,7 +323,9 @@ export function GalleryPage({ details }: GalleryPageProps) {
     selectedAssets.size,
     setSelectedAssets,
     showNameModal,
+    showOpenInBrowserModal,
     showSettingsModal,
+    mobileSave.state.phase,
   ]);
 
   const groups = useMemo(() => groupAssetsByDate(filteredAssets), [filteredAssets]);
@@ -357,7 +401,13 @@ export function GalleryPage({ details }: GalleryPageProps) {
     );
   }, [isFilterActive, realKey, filteredAssets]);
 
-  const startDownloadSpinner = () => {
+  const showIosZipHint = useCallback(() => {
+    if (iosDevice && !inIOSInApp) {
+      setDownloadHint('Saving ZIP to your Files app → Downloads');
+    }
+  }, [iosDevice, inIOSInApp]);
+
+  const startDownloadSpinner = useCallback(() => {
     setIsDownloading(true);
     let done = false;
     const finish = () => {
@@ -369,12 +419,58 @@ export function GalleryPage({ details }: GalleryPageProps) {
     };
     const fallback = setTimeout(finish, 2000);
     window.addEventListener('focus', finish);
-  };
+  }, []);
+
+  const triggerZipOrFileDownload = useCallback(
+    (targetAssets: SafeAsset[]) => {
+      if (targetAssets.length === 0) return;
+      if (inIOSInApp) {
+        setShowOpenInBrowserModal(true);
+        return;
+      }
+      startDownloadSpinner();
+      if (targetAssets.length === 1 && targetAssets[0].downloadUrl) {
+        if (iosDevice) {
+          setDownloadHint('Saving file to your Files app → Downloads');
+        }
+        window.location.assign(targetAssets[0].downloadUrl);
+        return;
+      }
+      showIosZipHint();
+      void triggerAssetIdsDownload(
+        realKey,
+        targetAssets.map((a) => a.id),
+      ).catch((err) => {
+        console.error('Download failed:', err);
+        setIsDownloading(false);
+      });
+    },
+    [inIOSInApp, iosDevice, realKey, showIosZipHint, startDownloadSpinner],
+  );
 
   const handleDownloadAll = (e: React.MouseEvent<HTMLAnchorElement>) => {
+    // Filtered small set on mobile: offer direct Save to Photos via Web Share.
+    if (
+      isFilterActive &&
+      canUseMobileSave &&
+      filteredAssets.length > 0 &&
+      filteredAssets.length <= MOBILE_SHARE_MAX_ITEMS
+    ) {
+      e.preventDefault();
+      void mobileSave.startSave(filteredAssets);
+      return;
+    }
+
+    // Full album or large ZIP inside Messenger/FB/IG iOS WebView: prompt to open Safari.
+    if (inIOSInApp) {
+      e.preventDefault();
+      setShowOpenInBrowserModal(true);
+      return;
+    }
+
     startDownloadSpinner();
+    showIosZipHint();
     if (isFilterActive && !filteredDirectDownloadUrl && filteredAssets.length > 0) {
-      // Filtered set > 40 items: mint a server-side ticket then trigger GET download.
       e.preventDefault();
       void triggerAssetIdsDownload(
         realKey,
@@ -384,20 +480,59 @@ export function GalleryPage({ details }: GalleryPageProps) {
         setIsDownloading(false);
       });
     }
-    // Otherwise let the native <a href> GET link handle the download directly (best for iOS Safari).
   };
 
   const handleDownloadSelection = (e: React.MouseEvent<HTMLAnchorElement>) => {
+    const selectedList = assets.filter((a) => selectedAssets.has(a.id));
+    if (selectedList.length === 0) {
+      e.preventDefault();
+      return;
+    }
+
+    // Mobile browser with Web Share file support (including iOS Safari & iOS Messenger WKWebView):
+    // save up to 20 selected items straight to Photos via the native share sheet!
+    if (canUseMobileSave && selectedList.length <= MOBILE_SHARE_MAX_ITEMS) {
+      e.preventDefault();
+      void mobileSave.startSave(selectedList);
+      return;
+    }
+
+    // >20 selected items inside iOS in-app browser: ZIP downloads are blocked by WKWebView.
+    if (inIOSInApp) {
+      e.preventDefault();
+      setShowOpenInBrowserModal(true);
+      return;
+    }
+
     startDownloadSpinner();
+    showIosZipHint();
     if (!directSelectionUrl) {
-      // > 40 selected items: mint a server-side ticket then trigger GET download.
       e.preventDefault();
       void downloadSelection().catch((err) => {
         console.error('Selection download failed:', err);
         setIsDownloading(false);
       });
     }
-    // For <= 40 items, let the native <a href="/share/.../download?asset_ids=..."> proceed.
+  };
+
+  const handleLightboxMobileDownload = useCallback(
+    (asset: SafeAsset) => {
+      if (canUseMobileSave) {
+        void mobileSave.startSave([asset]);
+      } else if (inIOSInApp) {
+        setShowOpenInBrowserModal(true);
+      }
+    },
+    [canUseMobileSave, inIOSInApp, mobileSave],
+  );
+
+  const dismissInAppBanner = () => {
+    setInAppBannerDismissed(true);
+    try {
+      sessionStorage.setItem('ipp_inapp_banner_dismissed', '1');
+    } catch {
+      /* ignore */
+    }
   };
 
   const openSettings = () => {
@@ -557,6 +692,36 @@ export function GalleryPage({ details }: GalleryPageProps) {
         </div>
       </div>
 
+      {inIOSInApp && allowDownload && !inAppBannerDismissed && (
+        <div className="inapp-banner" role="region" aria-label="Browser notice">
+          <span className="inapp-banner-text">
+            Viewing in {inAppBrowserName}.{' '}
+            {safariEscapeUrl ? (
+              <a href={safariEscapeUrl} className="inapp-banner-link">
+                Open in Safari
+              </a>
+            ) : (
+              <button
+                type="button"
+                className="inapp-banner-link"
+                onClick={() => setShowOpenInBrowserModal(true)}
+              >
+                Open in Safari
+              </button>
+            )}{' '}
+            for Download All.
+          </span>
+          <button
+            type="button"
+            className="inapp-banner-close"
+            aria-label="Dismiss notice"
+            onClick={dismissInAppBanner}
+          >
+            ✕
+          </button>
+        </div>
+      )}
+
       {albumDescription && (
         <div id="album-description">
           <h2>{albumDescription}</h2>
@@ -679,6 +844,9 @@ export function GalleryPage({ details }: GalleryPageProps) {
         activeAssetId={activeSlideId}
         onActiveAssetChange={handleActiveAssetChange}
         onClose={handleLightboxClose}
+        onMobileDownload={
+          canUseMobileSave || inIOSInApp ? handleLightboxMobileDownload : undefined
+        }
       />
 
       {/* Proportional Date Scrubber */}
@@ -745,6 +913,39 @@ export function GalleryPage({ details }: GalleryPageProps) {
         onRetryFailed={retryFailed}
         onDismiss={dismissUploadStatus}
       />
+
+      {downloadHint && (
+        <div className="download-hint-toast" role="status" aria-live="polite">
+          <span>📦 {downloadHint}</span>
+          <button
+            type="button"
+            className="toast-close-btn"
+            aria-label="Dismiss notice"
+            onClick={() => setDownloadHint(null)}
+          >
+            ✕
+          </button>
+        </div>
+      )}
+
+      <SavePhotosModal
+        state={mobileSave.state}
+        onTriggerShare={() => {
+          void mobileSave.triggerNativeShare().then((saved) => {
+            if (saved) setSelectedAssets(new Set());
+          });
+        }}
+        onFallbackDownload={triggerZipOrFileDownload}
+        onOpenInBrowserFallback={() => setShowOpenInBrowserModal(true)}
+        onClose={mobileSave.close}
+      />
+
+      {showOpenInBrowserModal && (
+        <OpenInBrowserModal
+          appName={inAppBrowserName || 'This app'}
+          onClose={() => setShowOpenInBrowserModal(false)}
+        />
+      )}
 
       {showNameModal && (
         <NameModal
