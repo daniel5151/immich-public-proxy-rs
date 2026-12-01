@@ -101,6 +101,13 @@ pub struct SseDonePayload {
     pub pending: Vec<String>,
 }
 
+#[derive(Debug, Clone, Deserialize, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../frontend/src/types/generated/")]
+pub struct DownloadTicketResponse {
+    pub ticket: String,
+}
+
 fn ratio_from_exif(exif: &serde_json::Value) -> Option<f32> {
     let w = exif.get("exifImageWidth")?.as_f64()? as f32;
     let h = exif.get("exifImageHeight")?.as_f64()? as f32;

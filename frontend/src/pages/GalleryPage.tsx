@@ -11,7 +11,11 @@ import { SettingsModal } from '../components/SettingsModal';
 import { GalleryGrid } from '../components/GalleryGrid';
 import { GalleryLightbox } from '../components/GalleryLightbox';
 import { useUploaderFilter } from '../hooks/useUploaderFilter';
-import { useSelection, submitAssetIdsDownload } from '../hooks/useSelection';
+import {
+  useSelection,
+  buildDirectDownloadUrl,
+  triggerAssetIdsDownload,
+} from '../hooks/useSelection';
 import { useDateScrubber } from '../hooks/useDateScrubber';
 import { useUpload } from '../hooks/useUpload';
 import { useGalleryViewport } from '../hooks/useGalleryViewport';
@@ -67,13 +71,14 @@ export function GalleryPage({ details }: GalleryPageProps) {
     resetFilters,
   } = useUploaderFilter(sortedAssets);
 
-  // Multi-select state + POST-based bulk download (only active when allowDownload).
+  // Multi-select state + iOS-safe GET/ticket bulk download (only active when allowDownload).
   const {
     selectedAssets,
     setSelectedAssets,
     onToggleAsset,
     getGroupSelectionStatus,
     onToggleGroup,
+    directSelectionUrl,
     downloadSelection,
   } = useSelection(filteredAssets, realKey, allowDownload);
 
@@ -344,15 +349,15 @@ export function GalleryPage({ details }: GalleryPageProps) {
     resetTailAnchor();
   }, [enabledUploaders, mediaTypeFilter, sortOrder]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const handleDownloadAll = (e: React.MouseEvent<HTMLAnchorElement>) => {
-    if (isFilterActive && filteredAssets.length > 0) {
-      // Download only the currently filtered subset via POST.
-      e.preventDefault();
-      submitAssetIdsDownload(
-        realKey,
-        filteredAssets.map((a) => a.id),
-      );
-    }
+  const filteredDirectDownloadUrl = useMemo(() => {
+    if (!isFilterActive) return `/share/${encodeURIComponent(realKey)}/download`;
+    return buildDirectDownloadUrl(
+      realKey,
+      filteredAssets.map((a) => a.id),
+    );
+  }, [isFilterActive, realKey, filteredAssets]);
+
+  const startDownloadSpinner = () => {
     setIsDownloading(true);
     let done = false;
     const finish = () => {
@@ -364,6 +369,35 @@ export function GalleryPage({ details }: GalleryPageProps) {
     };
     const fallback = setTimeout(finish, 2000);
     window.addEventListener('focus', finish);
+  };
+
+  const handleDownloadAll = (e: React.MouseEvent<HTMLAnchorElement>) => {
+    startDownloadSpinner();
+    if (isFilterActive && !filteredDirectDownloadUrl && filteredAssets.length > 0) {
+      // Filtered set > 40 items: mint a server-side ticket then trigger GET download.
+      e.preventDefault();
+      void triggerAssetIdsDownload(
+        realKey,
+        filteredAssets.map((a) => a.id),
+      ).catch((err) => {
+        console.error('Filtered download failed:', err);
+        setIsDownloading(false);
+      });
+    }
+    // Otherwise let the native <a href> GET link handle the download directly (best for iOS Safari).
+  };
+
+  const handleDownloadSelection = (e: React.MouseEvent<HTMLAnchorElement>) => {
+    startDownloadSpinner();
+    if (!directSelectionUrl) {
+      // > 40 selected items: mint a server-side ticket then trigger GET download.
+      e.preventDefault();
+      void downloadSelection().catch((err) => {
+        console.error('Selection download failed:', err);
+        setIsDownloading(false);
+      });
+    }
+    // For <= 40 items, let the native <a href="/share/.../download?asset_ids=..."> proceed.
   };
 
   const openSettings = () => {
@@ -426,19 +460,23 @@ export function GalleryPage({ details }: GalleryPageProps) {
                 Select all ({filteredAssets.length})
               </button>
             )}
-            <button
-              type="button"
-              className="icon-btn"
+            <a
+              className={`icon-btn ${isDownloading ? 'disabled' : ''}`}
+              href={directSelectionUrl ?? `#download-selection`}
               title="Download selection"
               aria-label="Download selection"
-              onClick={downloadSelection}
+              onClick={handleDownloadSelection}
             >
-              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
-                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
-                <polyline points="7 10 12 15 17 10" />
-                <line x1="12" y1="15" x2="12" y2="3" />
-              </svg>
-            </button>
+              {isDownloading ? (
+                <span className="loader-small" />
+              ) : (
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+                  <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                  <polyline points="7 10 12 15 17 10" />
+                  <line x1="12" y1="15" x2="12" y2="3" />
+                </svg>
+              )}
+            </a>
           </div>
         </div>
       )}
@@ -471,7 +509,7 @@ export function GalleryPage({ details }: GalleryPageProps) {
           {allowDownload && filteredAssets.length > 0 && (
             <div id="download-all">
               <a
-                href={`/share/${realKey}/download`}
+                href={filteredDirectDownloadUrl ?? `#download-filtered`}
                 title={isFilterActive ? `Download ${filteredAssets.length} filtered` : 'Download all'}
                 className={`header-btn ${isDownloading ? 'disabled' : ''}`}
                 onClick={handleDownloadAll}

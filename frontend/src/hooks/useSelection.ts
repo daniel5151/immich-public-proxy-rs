@@ -1,29 +1,44 @@
 import { useState, useRef, useEffect, useCallback } from 'react';
 import type { SafeAsset } from '../types/generated/SafeAsset';
+import type { DownloadTicketResponse } from '../types/generated/DownloadTicketResponse';
 
 /**
- * Triggers a native browser ZIP download for an arbitrary number of asset IDs
- * using a hidden same-origin POST form, avoiding GET URL-length (`414`) limits
- * while preserving browser-native streaming downloads.
+ * Up to this many UUIDs (~1.5 KiB) fit comfortably in a direct GET query string,
+ * letting iOS Safari and mobile WebViews handle the tap as a native `<a href>`
+ * download with zero JS indirection. Larger selections mint a short-lived
+ * server-side ticket via POST and immediately navigate to the GET ticket URL.
  */
-export function submitAssetIdsDownload(realKey: string, ids: Iterable<string>) {
-  const idList = Array.from(ids);
-  if (idList.length === 0) return;
+export const MAX_DIRECT_GET_IDS = 40;
 
-  const form = document.createElement('form');
-  form.method = 'POST';
-  form.action = `/share/${encodeURIComponent(realKey)}/download`;
-  form.style.display = 'none';
+export function buildDirectDownloadUrl(realKey: string, ids: string[]): string | null {
+  if (ids.length === 0 || ids.length > MAX_DIRECT_GET_IDS) return null;
+  return `/share/${encodeURIComponent(realKey)}/download?asset_ids=${encodeURIComponent(ids.join(','))}`;
+}
 
-  const input = document.createElement('input');
-  input.type = 'hidden';
-  input.name = 'asset_ids';
-  input.value = idList.join(',');
-  form.appendChild(input);
+export async function triggerAssetIdsDownload(realKey: string, ids: string[]): Promise<void> {
+  if (ids.length === 0) return;
 
-  document.body.appendChild(form);
-  form.submit();
-  form.remove();
+  const directUrl = buildDirectDownloadUrl(realKey, ids);
+  if (directUrl) {
+    window.location.assign(directUrl);
+    return;
+  }
+
+  // Large selection (> 40 assets): mint a 60s ticket via POST (matches Nginx's
+  // 512k /download location) then trigger a pure GET download (iOS Safari safe).
+  const body = new URLSearchParams({ asset_ids: ids.join(',') });
+  const res = await fetch(`/share/${encodeURIComponent(realKey)}/download?ticket=1`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body,
+  });
+  if (!res.ok) {
+    throw new Error(`Download preparation failed (${res.status})`);
+  }
+  const data: DownloadTicketResponse = await res.json();
+  window.location.assign(
+    `/share/${encodeURIComponent(realKey)}/download?ticket=${encodeURIComponent(data.ticket)}`,
+  );
 }
 
 /**
@@ -98,9 +113,12 @@ export function useSelection(
     [allowDownload],
   );
 
-  const downloadSelection = useCallback(() => {
+  const selectedIds = Array.from(selectedAssets);
+  const directSelectionUrl = allowDownload ? buildDirectDownloadUrl(realKey, selectedIds) : null;
+
+  const downloadSelection = useCallback(async () => {
     if (!allowDownload || selectedAssets.size === 0) return;
-    submitAssetIdsDownload(realKey, selectedAssets);
+    await triggerAssetIdsDownload(realKey, Array.from(selectedAssets));
   }, [allowDownload, realKey, selectedAssets]);
 
   return {
@@ -109,6 +127,7 @@ export function useSelection(
     onToggleAsset,
     getGroupSelectionStatus,
     onToggleGroup,
+    directSelectionUrl,
     downloadSelection,
   };
 }

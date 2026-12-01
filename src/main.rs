@@ -21,8 +21,59 @@ use axum::{
 };
 use std::net::SocketAddr;
 use std::sync::{Arc, OnceLock};
-use tower_http::{compression::CompressionLayer, services::ServeDir, trace::TraceLayer};
+use tower_http::{
+    compression::{CompressionLayer, Predicate},
+    services::ServeDir,
+    trace::TraceLayer,
+};
 use tracing::{error, info};
+
+/// Explicit allowlist compression predicate.
+///
+/// Only compresses text/code/JSON payloads. Explicitly excludes already-compressed
+/// or streamed binary formats (`application/zip`, `video/*`, `audio/*`, raster
+/// `image/*`, `text/event-stream`), `206 Partial Content`, and any `attachment`
+/// download — Brotli/Gzip on `application/zip` or `video/mp4` burns CPU, strips
+/// `Content-Length`, and breaks iOS Safari downloads and video seeking.
+#[derive(Clone, Copy)]
+struct CompressiblePredicate;
+
+impl Predicate for CompressiblePredicate {
+    fn should_compress<B>(&self, response: &axum::http::Response<B>) -> bool {
+        if response.status() == StatusCode::PARTIAL_CONTENT
+            || response.headers().contains_key(header::CONTENT_RANGE)
+            || response.headers().contains_key(header::CONTENT_ENCODING)
+        {
+            return false;
+        }
+        if response
+            .headers()
+            .get(header::CONTENT_DISPOSITION)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.trim_start().to_ascii_lowercase().starts_with("attachment"))
+        {
+            return false;
+        }
+        let Some(ct) = response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+        else {
+            return false;
+        };
+        let mime = ct.split(';').next().unwrap_or("").trim();
+        matches!(
+            mime.to_ascii_lowercase().as_str(),
+            "text/html"
+                | "text/css"
+                | "text/plain"
+                | "text/javascript"
+                | "application/javascript"
+                | "application/json"
+                | "image/svg+xml"
+        )
+    }
+}
 
 fn html_escape(s: &str) -> String {
     s.replace('&', "&amp;")
@@ -323,7 +374,7 @@ async fn main() {
         )
         // Strict default body cap for all non-upload/non-download-POST routes.
         .layer(DefaultBodyLimit::max(64 * 1024))
-        .layer(CompressionLayer::new())
+        .layer(CompressionLayer::new().compress_when(CompressiblePredicate))
         .layer(TraceLayer::new_for_http())
         .layer(axum::middleware::from_fn(security_and_cache_headers))
         .with_state(state);
@@ -337,4 +388,46 @@ async fn main() {
     .with_graceful_shutdown(shutdown_signal())
     .await
     .unwrap();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::Response as HttpResponse;
+
+    fn resp(status: StatusCode, ct: &str, disp: Option<&str>) -> HttpResponse<axum::body::Body> {
+        let mut b = HttpResponse::builder()
+            .status(status)
+            .header(header::CONTENT_TYPE, ct);
+        if let Some(d) = disp {
+            b = b.header(header::CONTENT_DISPOSITION, d);
+        }
+        b.body(axum::body::Body::empty()).unwrap()
+    }
+
+    #[test]
+    fn test_compressible_predicate_allowlist() {
+        let p = CompressiblePredicate;
+        assert!(p.should_compress(&resp(StatusCode::OK, "application/json", None)));
+        assert!(p.should_compress(&resp(StatusCode::OK, "text/html; charset=utf-8", None)));
+        assert!(p.should_compress(&resp(StatusCode::OK, "text/javascript", None)));
+        assert!(p.should_compress(&resp(StatusCode::OK, "text/css", None)));
+
+        // Never compress ZIP archives, video streams, images, SSE, 206, or attachments.
+        assert!(!p.should_compress(&resp(
+            StatusCode::OK,
+            "application/zip",
+            Some("attachment; filename=\"a.zip\"")
+        )));
+        assert!(!p.should_compress(&resp(StatusCode::OK, "application/zip", None)));
+        assert!(!p.should_compress(&resp(StatusCode::OK, "video/mp4", None)));
+        assert!(!p.should_compress(&resp(StatusCode::PARTIAL_CONTENT, "video/mp4", None)));
+        assert!(!p.should_compress(&resp(StatusCode::OK, "image/jpeg", None)));
+        assert!(!p.should_compress(&resp(StatusCode::OK, "text/event-stream", None)));
+        assert!(!p.should_compress(&resp(
+            StatusCode::OK,
+            "text/plain",
+            Some("attachment; filename=\"note.txt\"")
+        )));
+    }
 }

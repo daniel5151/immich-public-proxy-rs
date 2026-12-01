@@ -462,6 +462,11 @@ body.selection-mode .date-selector,
     background: rgba(255, 255, 255, 0.1);
 }
 
+.icon-btn.disabled {
+    opacity: 0.6;
+    pointer-events: none;
+}
+
 /* Checkbox overlay */
 .tile-selector {
     position: absolute;
