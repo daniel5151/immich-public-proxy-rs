@@ -13,7 +13,14 @@ Cargo.lock
 # MSVC Windows builds of rustc generate these, which store debugging information
 *.pdb
 
+# Skills can hold personal deets (keys, hostnames), so they're private unless listed here.
+.agents/skills/*
+!.agents/skills/example-images/
+!.agents/skills/immich-e2e/
+!.agents/skills/immich-openapi-spec/
+.agents/skills/example-images/resources/downloaded/
+__pycache__/
+
 # has some personal deets
-.agents/skills/
 deploy.sh
 .env.local

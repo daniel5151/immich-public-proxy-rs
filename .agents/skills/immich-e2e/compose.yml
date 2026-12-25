@@ -1,0 +1,27 @@
+# Throwaway Immich, reachable from this machine only. Managed by scripts/up.sh and scripts/down.sh.
+# When bumping IMMICH_VERSION's default, sync the redis/postgres images with that release's
+# own docker-compose.yml: https://github.com/immich-app/immich/releases/download/v<version>/docker-compose.yml
+name: ipp-e2e
+services:
+  server:
+    image: ghcr.io/immich-app/immich-server:v${IMMICH_VERSION:-4.0.1}
+    ports: ['127.0.0.1:22830:2283']
+    environment:
+      DB_HOSTNAME: db
+      DB_PASSWORD: e2e
+      DB_USERNAME: postgres
+      DB_DATABASE_NAME: immich
+      REDIS_HOSTNAME: redis
+      IMMICH_MACHINE_LEARNING_ENABLED: 'false'
+    volumes: ['data:/data', 'cache:/cache']
+    depends_on:
+      redis: {condition: service_started}
+      db: {condition: service_healthy} # Immich exits if Postgres isn't accepting connections yet
+  redis:
+    image: docker.io/valkey/valkey:9@sha256:3add1a336a920ea54770a001ab6feb3da5fceea96a40373a3a2cd469b815f0b7
+  db:
+    image: ghcr.io/immich-app/postgres:19-vectorchord1.5.0
+    environment: {POSTGRES_PASSWORD: e2e, POSTGRES_USER: postgres, POSTGRES_DB: immich, POSTGRES_INITDB_ARGS: '--data-checksums'}
+    shm_size: 128mb
+    volumes: ['pg:/var/lib/postgresql/data']
+volumes: {data: {}, cache: {}, pg: {}}
