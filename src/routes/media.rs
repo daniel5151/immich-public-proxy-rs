@@ -29,6 +29,7 @@ pub(crate) fn is_safe_inline_image_mime(content_type: Option<&str>) -> bool {
             | "image/avif"
             | "image/heic"
             | "image/heif"
+            | "image/jxl"
     )
 }
 
@@ -252,6 +253,7 @@ mod tests {
     #[test]
     fn test_media_security_header_helpers() {
         assert!(is_safe_inline_image_mime(Some("image/jpeg")));
+        assert!(is_safe_inline_image_mime(Some("image/jxl")));
         assert!(is_safe_inline_image_mime(Some("image/webp; charset=utf-8")));
         assert!(!is_safe_inline_image_mime(Some("image/svg+xml")));
         assert!(!is_safe_inline_image_mime(Some("text/html")));

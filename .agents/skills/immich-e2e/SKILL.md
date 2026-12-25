@@ -52,7 +52,7 @@ The API keys get exactly the permissions documented in `README.md`. If the proxy
 > 2. Click a photo: the lightbox opens and its image loads. Close it.
 > 3. /s/pwslug: password form. "wrong" shows an inline "Incorrect password" error, "asd" shows the gallery.
 > 4. /s/expiredslug and /s/does-not-exist: an invalid-link message, not a password form. Report the text.
-> 5. /s/openslug: build a JPEG File from a canvas, set it on the file input via DataTransfer and dispatch a bubbling change event. Enter "UI Tester" if asked for a name. The upload POST returns 200 and the new tile appears without a reload within 30 s.
+> 5. /s/openslug: build a JPEG File from a canvas, set it on the file input via DataTransfer and dispatch a bubbling change event. Enter "UI Tester" if asked for a name. The upload POST returns 200 and the new tile appears without a reload within 30 s. A success toast also appears, but only for 4 s, so install a MutationObserver that records its text before uploading.
 > 6. Reload: the new photo is still there, attributed to "UI Tester".
 
 ## Porting to a new Immich version

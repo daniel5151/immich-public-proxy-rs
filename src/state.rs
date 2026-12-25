@@ -3,7 +3,7 @@ use crate::config::AppConfig;
 use crate::immich_client::client::ImmichClient;
 use crate::immich_client::model::Tag;
 use crate::security::RateLimiter;
-use parking_lot::{Mutex, RwLock};
+use parking_lot::RwLock;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -270,8 +270,8 @@ pub struct AppState {
     pub users_cache: TtlCache<(), HashMap<String, String>>,
     pub tags_cache: TtlCache<String, Vec<Tag>>,
     pub added_albums: RwLock<HashSet<String>>,
-    pub tag_id_cache: RwLock<HashMap<String, String>>,
-    pub tag_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Serializes album editor grants (see `routes::upload`).
+    pub album_grant_lock: tokio::sync::Mutex<()>,
     pub processed_assets: ProcessedAssetStore,
     pub upload_sessions: UploadSessionRegistry,
     pub upload_semaphore: Semaphore,
@@ -300,8 +300,7 @@ impl AppState {
             users_cache: TtlCache::new(Duration::from_secs(60), 4),
             tags_cache: TtlCache::new(Duration::from_secs(30), 8),
             added_albums: RwLock::new(HashSet::new()),
-            tag_id_cache: RwLock::new(HashMap::new()),
-            tag_locks: Mutex::new(HashMap::new()),
+            album_grant_lock: tokio::sync::Mutex::new(()),
             processed_assets: ProcessedAssetStore::new(),
             upload_sessions: UploadSessionRegistry::new(),
             upload_semaphore: Semaphore::new(upload_concurrency),

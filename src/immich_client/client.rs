@@ -1,10 +1,9 @@
 use crate::config::AppConfig;
-use crate::immich_client::model::{Asset, SharedLink, TimeBucket, TimeBucketData, User};
+use crate::immich_client::model::{Asset, TimeBucket, TimeBucketData, User};
 use futures_util::StreamExt;
-use parking_lot::RwLock;
 use reqwest::{Client, Url};
-use std::sync::{Arc, Once, OnceLock};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 use tracing::warn;
 
 /// Timeout applied to non-streaming Immich JSON metadata requests so a stalled
@@ -19,7 +18,6 @@ pub struct ImmichClient {
     pub admin_api_key: Option<String>,
     pub upload_api_key: Option<String>,
     upload_user_id: Arc<OnceLock<String>>,
-    admin_links_cache: Arc<RwLock<Option<(Vec<SharedLink>, Instant)>>>,
 }
 
 impl ImmichClient {
@@ -35,7 +33,6 @@ impl ImmichClient {
             admin_api_key: config.admin_api_key.clone(),
             upload_api_key: config.upload_api_key.clone(),
             upload_user_id: Arc::new(OnceLock::new()),
-            admin_links_cache: Arc::new(RwLock::new(None)),
         }
     }
 
@@ -136,63 +133,8 @@ impl ImmichClient {
         self.put_with_key(path, admin_key, body).await
     }
 
-    /// Queries the admin `/shared-links` endpoint to find a link by its key or slug,
-    /// caching the link list briefly (15s) to prevent duplicate/amplified admin calls.
-    pub async fn get_admin_shared_link(
-        &self,
-        key_or_slug: &str,
-    ) -> Result<Option<SharedLink>, reqwest::Error> {
-        const ADMIN_LINKS_TTL: Duration = Duration::from_secs(15);
-
-        if self.admin_api_key.is_none() {
-            return Ok(None);
-        }
-
-        {
-            let guard = self.admin_links_cache.read();
-            if let Some((ref links, ts)) = *guard {
-                if ts.elapsed() < ADMIN_LINKS_TTL {
-                    return Ok(links
-                        .iter()
-                        .find(|link| {
-                            link.key == key_or_slug || link.slug.as_deref() == Some(key_or_slug)
-                        })
-                        .cloned());
-                }
-            }
-        }
-
-        let Some(res) = self.admin_get("/shared-links").await else {
-            return Ok(None);
-        };
-
-        let res = res.error_for_status().map_err(|e| {
-            static WARN_ONCE: Once = Once::new();
-            WARN_ONCE.call_once(|| {
-                warn!("Admin API /shared-links failed: {e} — slug and password detection will use fallback heuristics");
-            });
-            e
-        })?;
-
-        let links: Vec<SharedLink> = match res.json().await {
-            Ok(l) => l,
-            Err(_) => return Ok(None),
-        };
-
-        let found = links
-            .iter()
-            .find(|link| link.key == key_or_slug || link.slug.as_deref() == Some(key_or_slug))
-            .cloned();
-
-        {
-            let mut guard = self.admin_links_cache.write();
-            *guard = Some((links, Instant::now()));
-        }
-
-        Ok(found)
-    }
-
-    /// Fetches `/shared-links/me`, trying as `key` first and falling back to `slug` on 401.
+    /// Fetches `/shared-links/me`, trying as `key` first and falling back to `slug` if Immich
+    /// reports that no such key exists.
     pub async fn fetch_share_me(
         &self,
         key_or_slug: &str,
@@ -208,29 +150,21 @@ impl ImmichClient {
         let status = res.status();
         let text = res.text().await.unwrap_or_default();
 
-        if status == 401 {
-            let is_slug = match self.get_admin_shared_link(key_or_slug).await {
-                Ok(Some(link)) => link.slug.as_deref() == Some(key_or_slug),
-                _ => text.contains("Invalid share key"),
-            };
-
-            if is_slug {
-                let slug_url = self.build_url("/shared-links/me", &[("slug", key_or_slug)]);
-                let mut slug_req = self.http_client.get(&slug_url).timeout(METADATA_TIMEOUT);
-                if let Some(token) = valid_token {
-                    slug_req =
-                        slug_req.header("cookie", format!("immich_shared_link_token={}", token));
-                }
-                if let Ok(r) = slug_req.send().await {
-                    return Ok((r.status(), r.text().await.unwrap_or_default()));
-                }
+        // Expired links produce the same message, and the slug retry just fails again.
+        if status == 401 && text.contains("Invalid share key") {
+            let slug_url = self.build_url("/shared-links/me", &[("slug", key_or_slug)]);
+            let mut slug_req = self.http_client.get(&slug_url).timeout(METADATA_TIMEOUT);
+            if let Some(token) = valid_token {
+                slug_req = slug_req.header("cookie", format!("immich_shared_link_token={}", token));
             }
+            let res = slug_req.send().await?;
+            return Ok((res.status(), res.text().await.unwrap_or_default()));
         }
 
         Ok((status, text))
     }
 
-    /// Fetches all assets for a shared album using the Immich v3 timeline bucket API.
+    /// Fetches all assets for a shared album using the timeline bucket API.
     pub async fn fetch_album_assets(
         &self,
         album_id: &str,
@@ -332,7 +266,6 @@ impl ImmichClient {
                     duration_ms: data.duration.get(i).copied().flatten(),
                     exif_info: None,
                     owner: None,
-                    tags: None,
                 };
                 all_assets.push(asset);
             }

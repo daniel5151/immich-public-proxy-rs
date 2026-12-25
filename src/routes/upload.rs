@@ -18,8 +18,6 @@ use tracing::{error, info, warn};
 
 const ALLOWED_UPLOAD_FIELDS: &[&str] = &[
     "assetData",
-    "deviceAssetId",
-    "deviceId",
     "fileCreatedAt",
     "fileModifiedAt",
     "filename",
@@ -228,6 +226,41 @@ async fn pump_filtered_multipart(
     sink.finish().await
 }
 
+/// Makes the upload service account an editor of `album_id`. Best effort: on failure the
+/// upload proceeds, and the next one tries again.
+async fn ensure_album_editor(state: &AppState, album_id: &str, user_id: &str) {
+    if state.added_albums.read().contains(album_id) {
+        return;
+    }
+    // Immich skips existing members (the owner included), but its check isn't atomic:
+    // concurrent grants from a burst of first uploads fail with a 500.
+    let _guard = state.album_grant_lock.lock().await;
+    if state.added_albums.read().contains(album_id) {
+        return;
+    }
+
+    let body = serde_json::json!({
+        "albumUsers": [{ "userId": user_id, "role": "editor" }]
+    });
+    match state
+        .immich
+        .admin_put(&format!("/albums/{album_id}/users"), &body)
+        .await
+    {
+        Some(res) if res.status().is_success() => {
+            state.added_albums.write().insert(album_id.to_string());
+        }
+        Some(res) => {
+            let status = res.status();
+            let body = res.text().await.unwrap_or_default();
+            warn!("upload: could not grant service account editor on album {album_id} (status {status} — {body}); proceeding");
+        }
+        None => {
+            warn!("upload: could not send add user request (request failed or IMMICH_API_KEY unset)");
+        }
+    }
+}
+
 pub async fn upload_asset_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -283,44 +316,7 @@ pub async fn upload_asset_handler(
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
 
-    let upload_user_is_owner = share_link
-        .album
-        .as_ref()
-        .and_then(|a| a.get_owner())
-        .map(|o| o.id == service_account_user_id)
-        .unwrap_or(false);
-
-    let is_added = state.added_albums.read().contains(&album_id);
-    if !is_added && !upload_user_is_owner {
-        let add_users_body = serde_json::json!({
-            "albumUsers": [{
-                "userId": service_account_user_id,
-                "role": "editor"
-            }]
-        });
-        if let Some(res) = state
-            .immich
-            .admin_put(&format!("/albums/{}/users", album_id), &add_users_body)
-            .await
-        {
-            let status = res.status();
-            if status.is_success() || status == StatusCode::CONFLICT {
-                // granted or already a member
-            } else if status == StatusCode::BAD_REQUEST {
-                let body = res.text().await.unwrap_or_default();
-                if !body.contains("already") {
-                    warn!(
-                        "upload: could not grant service account editor on album {album_id} (status {status} — {body}); proceeding"
-                    );
-                }
-            } else {
-                warn!("upload: could not grant service account editor on album {album_id}: status {status}");
-            }
-        } else {
-            warn!("upload: failed to send add user request (admin key missing)");
-        }
-        state.added_albums.write().insert(album_id.clone());
-    }
+    ensure_album_editor(&state, &album_id, &service_account_user_id).await;
 
     // Stream-filter the multipart body in O(1) RAM.
     let boundary = format!("ipp-boundary-{}", random_hex_128());

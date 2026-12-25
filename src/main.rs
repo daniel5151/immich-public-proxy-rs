@@ -113,10 +113,7 @@ async fn serve_share_html(
     }
 
     let details_res = api::get_share_details::get_share_details(&state, key.clone(), &headers).await;
-    if matches!(
-        details_res,
-        Err(ShareDetailsError::InvalidKey | ShareDetailsError::NotAccessible)
-    ) {
+    if matches!(details_res, Err(ShareDetailsError::InvalidKey)) {
         state.probe_limiter.penalize(client_ip);
     }
 

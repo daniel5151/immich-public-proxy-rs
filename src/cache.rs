@@ -64,6 +64,14 @@ where
         }
         guard.insert(key, (val, Instant::now()));
     }
+
+    pub fn remove<Q>(&self, key: &Q)
+    where
+        K: std::borrow::Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        self.entries.write().remove(key);
+    }
 }
 
 type TokenCacheKey = (String, Option<[u8; 32]>);

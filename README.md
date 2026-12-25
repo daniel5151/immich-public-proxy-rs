@@ -9,8 +9,8 @@ Share photos and albums from [Immich](https://github.com/immich-app/immich) with
 
 > [!NOTE]
 >
-> This project has been tested working with Immich 3.3.5. It will not work with
-> past versions (< 3.0), and future versions _may_ include breaking API changes,
+> This project has been tested working with Immich 4.0.1. It will not work with
+> past versions (< 4.0), and future versions _may_ include breaking API changes,
 > requiring this codebase to be updated.
 
 ---
@@ -97,7 +97,7 @@ Configuration is handled via environment variables.
 | `IMMICH_URL`                     |   Yes    | The internal URL of your Immich instance (e.g., `http://192.168.1.50:2283`).                                                                          |
 | `IPP_SITE_ROOT`                  |    No    | Path to the static assets directory (also accepts `LEPTOS_SITE_ROOT`). Defaults to `target/site`.                                                     |
 | `IPP_BIND_ADDR`                  |    No    | Address and port to bind to (also accepts `LEPTOS_SITE_ADDR`). Defaults to `127.0.0.1:3000`.                                                          |
-| `IMMICH_API_KEY`                 |    No    | Admin/owner API key. Enables password detection, link-not-found resolution, and name fallback resolution.                                             |
+| `IMMICH_API_KEY`                 |    No    | Admin/owner API key. Enables uploader name/attribution resolution and grants the upload account access to albums.                                     |
 | `IMMICH_API_KEY_UPLOAD_USER`     |    No    | Service account/user API key for uploads. Enabling upload support requires this key.                                                                  |
 | `IPP_PUBLIC_BASE_URL`            |    No    | The public URL of the proxy (e.g., `https://photos.example.com`). Used for SEO/OpenGraph preview tags. Generated dynamically from headers if omitted. |
 | `IPP_TAG_GUARD_SCHEDULE`         |    No    | Comma-separated re-check delays in seconds for the tag guard. Defaults to `2,4,8,16,30`.                                                              |
@@ -115,12 +115,10 @@ Depending on the features you enable, your API keys require specific permissions
 
 #### `IMMICH_API_KEY` (Owner/Admin API Key)
 
-Used to fetch share details, check passwords, and display uploader attribution badges.
+Used to display uploader attribution badges and to grant the upload service account access to albums.
 
 | Feature                         | Required Permissions     | Notes                                                                                                              |
 | :------------------------------ | :----------------------- | ------------------------------------------------------------------------------------------------------------------ |
-| **Password Protected Shares**   | `sharedLink.read`        | Used to query if a password is required for a share.                                                               |
-| **Link Not Found Resolution**   | `sharedLink.read`        | Distinguishes invalid keys from password-protected keys, avoiding infinite password prompt loops.                  |
 | **Uploader Attribution Badges** | `tag.read`, `asset.read` | Relies on photos having tags with format `SharedBy/{name}`.                                                        |
 | **Efficient User Resolution**   | `user.read`              | Recommended; allows fetching all users at once to resolve owner fallback names, avoiding slow sequential requests. |
 | **Upload User Album Access**    | `albumUser.create`       | Required to grant the upload service account editor access on albums.                                              |

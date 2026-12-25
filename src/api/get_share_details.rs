@@ -1,5 +1,5 @@
 use crate::dto::{ApiError, SafeAsset, SafeSharedLink, ShareDetails};
-use crate::immich_client::client::{ImmichClient, get_cookie_share_token};
+use crate::immich_client::client::get_cookie_share_token;
 use crate::immich_client::model::{Asset, MetadataSearchRequest, SearchResponse, SharedLink, Tag, User};
 use crate::state::AppState;
 use axum::{
@@ -18,7 +18,6 @@ use tracing::{debug, error, warn};
 pub enum ShareDetailsError {
     BadRequest,
     InvalidKey,
-    NotAccessible,
     Internal,
 }
 
@@ -73,7 +72,7 @@ pub async fn get_share_details(
         })?;
 
     if status == 401 {
-        return handle_unauthorized(&state.immich, &key, &text, ipp_public_base_url).await;
+        return handle_unauthorized(&key, &text, ipp_public_base_url);
     }
 
     if !status.is_success() {
@@ -95,7 +94,7 @@ pub async fn get_share_details(
     let show_metadata = link.show_metadata.unwrap_or(true);
     let mut safe_link = SafeSharedLink::from_base(link.clone(), state.config.has_upload_api_key());
 
-    // Immich v3: SharedLinkResponseDto no longer includes album assets inline.
+    // Album share responses do not include the assets inline.
     if link.r#type.as_deref() == Some("ALBUM") {
         if let Some(ref album) = link.album {
             if safe_link.assets.is_empty() {
@@ -214,17 +213,6 @@ pub async fn get_share_details_handler(
             )
                 .into_response()
         }
-        Err(ShareDetailsError::NotAccessible) => {
-            state.probe_limiter.penalize(client_ip);
-            (
-                StatusCode::FORBIDDEN,
-                Json(ApiError {
-                    error: "Share is not accessible".to_string(),
-                    retry_after: None,
-                }),
-            )
-                .into_response()
-        }
         Err(ShareDetailsError::Internal) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(ApiError {
@@ -239,35 +227,17 @@ pub async fn get_share_details_handler(
     resp
 }
 
-async fn handle_unauthorized(
-    client: &ImmichClient,
+fn handle_unauthorized(
     key: &str,
     body: &str,
     ipp_public_base_url: String,
 ) -> Result<ShareDetails, ShareDetailsError> {
-    if body.contains("Password required") || body.contains("Invalid password") {
-        debug!("Share {key:?} requires a password (per Immich 401 body)");
+    if body.contains("Password required") {
+        debug!("Share {key:?} requires a password");
         return Ok(password_required_response(key, ipp_public_base_url));
     }
-
-    match client.get_admin_shared_link(key).await {
-        Ok(Some(link)) if link.password.is_some() => {
-            debug!("Share {key:?} requires a password");
-            Ok(password_required_response(key, ipp_public_base_url))
-        }
-        Ok(Some(_)) => {
-            warn!("Share {key:?} returned 401 but has no password set — share is not accessible");
-            Err(ShareDetailsError::NotAccessible)
-        }
-        Ok(None) if client.admin_api_key.is_some() => {
-            debug!("Share {key:?} not found via admin API — invalid share key");
-            Err(ShareDetailsError::InvalidKey)
-        }
-        _ => {
-            debug!("Share {key:?} returned 401 and admin API is unavailable — assuming password required");
-            Ok(password_required_response(key, ipp_public_base_url))
-        }
-    }
+    debug!("Share {key:?} returned 401 — invalid or expired");
+    Err(ShareDetailsError::InvalidKey)
 }
 
 fn password_required_response(key: &str, ipp_public_base_url: String) -> ShareDetails {
@@ -363,33 +333,41 @@ async fn resolve_shared_by_tags_for_key(
             let album_id = album_id_owned.clone();
             async move {
                 let mut matched_ids = HashSet::new();
-                let mut page = 1u32;
+                let mut cursor = None;
 
                 loop {
-                    let search_req = MetadataSearchRequest {
-                        album_ids: Some(vec![album_id.clone()]),
-                        tag_ids: Some(vec![tag_id.clone()]),
-                        page: Some(page),
-                    };
+                    let search_req = MetadataSearchRequest::album_tag(&album_id, &tag_id, cursor);
 
                     let Some(search_res) = client
                         .post_with_key("/search/metadata", &api_key, &search_req)
                         .await
                     else {
+                        warn!("search/metadata request failed for tag {tag_id}");
                         break;
                     };
-                    let Ok(search_data) = search_res.json::<SearchResponse>().await else {
+                    let status = search_res.status();
+                    if !status.is_success() {
+                        let body = search_res.text().await.unwrap_or_default();
+                        // Expected for the upload key until its first upload joins it to the album.
+                        if body.contains("album.read") {
+                            debug!("search/metadata: no access to album {album_id}");
+                        } else {
+                            warn!("search/metadata failed for tag {tag_id}: {status} — {body}");
+                        }
                         break;
-                    };
-
-                    let has_next = search_data.assets.next_page.is_some();
-                    for item in search_data.assets.items {
-                        matched_ids.insert(item.id);
                     }
+                    let search_data = match search_res.json::<SearchResponse>().await {
+                        Ok(data) => data,
+                        Err(e) => {
+                            warn!("search/metadata unparsable for tag {tag_id} ({status}): {e}");
+                            break;
+                        }
+                    };
 
-                    if has_next {
-                        page += 1;
-                    } else {
+                    matched_ids.extend(search_data.assets.items.into_iter().map(|item| item.id));
+
+                    cursor = search_data.assets.next_cursor;
+                    if cursor.is_none() {
                         break;
                     }
                 }
@@ -426,7 +404,10 @@ async fn fetch_users_map_cached(state: &AppState) -> Option<HashMap<String, Stri
         return None;
     }
     let users = res.json::<Vec<User>>().await.ok()?;
-    let map: HashMap<String, String> = users.into_iter().map(|u| (u.id, u.name)).collect();
+    let map: HashMap<String, String> = users
+        .into_iter()
+        .filter_map(|u| Some((u.id.clone(), u.display_name()?)))
+        .collect();
     state.users_cache.insert((), map.clone());
     Some(map)
 }
@@ -474,13 +455,14 @@ async fn resolve_owner_fallback(state: &AppState, assets: &mut [SafeAsset]) {
                 return None;
             }
             let full_asset = res.json::<Asset>().await.ok()?;
-            Some((idx, full_asset.owner.map(|o| o.name)))
+            Some((idx, full_asset.owner.and_then(User::display_name)))
         }
     }))
     .buffer_unordered(8);
 
-    while let Some(Some((idx, owner_name))) = fetches.next().await {
-        if let Some(name) = owner_name {
+    while let Some(result) = fetches.next().await {
+        // One failed lookup must not stop the others from resolving.
+        if let Some((idx, Some(name))) = result {
             assets[idx].uploader_name = Some(name);
             assets[idx].uploader_is_fallback = true;
         }

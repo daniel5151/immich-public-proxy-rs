@@ -131,7 +131,7 @@ impl SafeAsset {
         let ratio = asset
             .ratio
             .filter(|r| r.is_finite() && *r > 0.0)
-            .or_else(|| match (asset.width, asset.height) {
+            .or(match (asset.width, asset.height) {
                 (Some(w), Some(h)) if w > 0 && h > 0 => Some(w as f32 / h as f32),
                 _ => None,
             })
@@ -145,7 +145,8 @@ impl SafeAsset {
             file_created_at: asset.file_created_at,
             ratio,
             thumbhash: asset.thumbhash,
-            duration_ms: asset.duration_ms,
+            // Immich reports 0 for some stills; don't badge those.
+            duration_ms: asset.duration_ms.filter(|&d| d > 0),
             uploader_name: None,
             uploader_is_fallback: false,
             owner_id: asset.owner_id,

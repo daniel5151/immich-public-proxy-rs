@@ -133,8 +133,6 @@ export function useUpload({ realKey, allowUpload, onAssetReady }: UseUploadArgs)
           const formData = new FormData();
           // Append small metadata fields before assetData so the proxy validates
           // all metadata fields before streaming the payload to Immich.
-          formData.append('deviceAssetId', file.name);
-          formData.append('deviceId', 'immich-public-proxy');
           formData.append('fileCreatedAt', fileDate);
           formData.append('fileModifiedAt', fileDate);
           formData.append('assetData', file, file.name);

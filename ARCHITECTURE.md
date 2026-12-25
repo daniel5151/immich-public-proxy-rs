@@ -32,7 +32,7 @@ graph TD
     React -->|API, Media & SSE| Axum
     Axum -->|Serves Static + Bootstrapped HTML| React
     Routes -->|Stream Media / ZIP / Uploads| Immich
-    Services -->|Tag + Verify + Deferred Guard| Immich
+    Services -->|Tag + Deferred Guard| Immich
     Cache -.-> Routes
 ```
 
@@ -65,7 +65,7 @@ graph TD
 │   ├── api/
 │   │   ├── get_share_details.rs # Share details + concurrent SharedBy tag resolution
 │   │   └── mod.rs
-│   ├── immich_client/          # Upstream Immich v3 API client & models
+│   ├── immich_client/          # Upstream Immich v4 API client & models
 │   │   ├── client.rs
 │   │   ├── model.rs
 │   │   └── mod.rs
@@ -78,7 +78,7 @@ graph TD
 │   │   ├── status.rs           # Event-driven session SSE + /upload/finish beacon
 │   │   └── upload.rs           # O(1) streaming multipart filter + background pipeline
 │   ├── services/
-│   │   ├── tag_guard.rs        # Single-flight tag creation, PUT+verify, deferred_tag_guard
+│   │   ├── tag_guard.rs        # SharedBy tag upsert + link, deferred_tag_guard
 │   │   └── mod.rs
 │   ├── cache.rs                # Bounded TtlCache, ShareDetailsCache (single-flight), StatusLinkCache
 │   ├── config.rs               # Typed AppConfig loaded & validated once at boot
@@ -97,13 +97,13 @@ graph TD
 When a browser or bot requests `GET /share/{key}` or `GET /s/{key}`, Axum fetches `ShareDetails` (via the single-flight `ShareDetailsCache`), injects HTML-escaped OpenGraph/Twitter tags into `<head>`, and embeds the serialized `ShareDetails` JSON inside an inert `<script id="__IPP_DATA__" type="application/json">` tag (strictly escaping `<`, `>`, `&`, U+2028/2029 and fully compatible with `script-src 'self'` CSP). React hydrates synchronously from `#__IPP_DATA__` with zero extra API round-trip or loading spinner flash.
 
 ### B. Password Unlock
-Password-protected shares render `PasswordPage`, which submits `POST /api/share/{key}/unlock` (`UnlockRequest` JSON). The backend enforces CSRF and per-IP rate limiting, authenticates against Immich's `POST /shared-links/login`, sets `HttpOnly` `SameSite=Lax` share-token cookies for both the slug and canonical key, and returns structured JSON (`UnlockResponse`) with inline error messages or `retryAfter` countdowns on `429`.
+Slug vs. key and password protection are detected from Immich's 401 message alone (`Invalid share key` retries as a slug, `Password required` shows the prompt, anything else is an invalid link); no admin API call is involved. Password-protected shares render `PasswordPage`, which submits `POST /api/share/{key}/unlock` (`UnlockRequest` JSON). The backend enforces CSRF and per-IP rate limiting, authenticates against Immich's `POST /shared-links/login`, sets `HttpOnly` `SameSite=Lax` share-token cookies for both the slug and canonical key, and returns structured JSON (`UnlockResponse`) with inline error messages or `retryAfter` countdowns on `429`.
 
 ### C. Uploading Media & Event-Driven SSE
 1. The frontend validates the uploader name client-side (matching `security::validate_uploader_name`), mints a session UUID, and uploads up to 3 files concurrently to `POST /share/{key}/upload?session=TOKEN` (continue-on-error with retry-failed, cancellation via `AbortController`, and `beforeunload` tab-close protection).
-2. `routes/upload.rs` stream-filters the multipart body in O(1) RAM (64 KiB pre-buffer, strict field allowlist, `IPP_MAX_UPLOAD_BYTES` cap) straight into Immich `POST /assets`, registers the returned asset ID in `state.upload_sessions`, invalidates `share_cache`, and spawns background tagging (`services/tag_guard.rs`).
-3. `tag_and_associate_asset` checks/restores trashed duplicates, creates `SharedBy/{name}` under a per-key single-flight lock, runs bounded PUT+verify cycles, adds the asset to the album, records `ProcessedOutcome::Ready` (or `Failed`), and immediately triggers `upload_sessions.notify_session()` to wake the SSE stream.
-4. On success, `deferred_tag_guard` runs detached on `IPP_TAG_GUARD_SCHEDULE` (`2,4,8,16,30`s) to defend against Immich's async metadata-extraction job wiping tags on keyword-less files—only re-linking on confirmed `TagState::Absent` and exiting after two consecutive `TagState::Present` confirmations.
+2. `routes/upload.rs` stream-filters the multipart body in O(1) RAM (64 KiB pre-buffer, strict field allowlist, `IPP_MAX_UPLOAD_BYTES` cap) straight into Immich `POST /assets` (after making sure the upload account is an album editor), registers the returned asset ID in `state.upload_sessions`, invalidates `share_cache`, and spawns background tagging (`services/tag_guard.rs`).
+3. `tag_and_associate_asset` checks/restores trashed duplicates, upserts `SharedBy/{name}` (`PUT /tags`) and links it (`PUT /tags/assets`), adds the asset to the album, records `ProcessedOutcome::Ready` (or `Failed`), and immediately triggers `upload_sessions.notify_session()` to wake the SSE stream.
+4. On success, `deferred_tag_guard` runs detached on `IPP_TAG_GUARD_SCHEDULE` (`2,4,8,16,30`s), because a late Immich metadata-extraction job can overwrite the tag with the file's own keywords. Each tick re-issues the idempotent link: a non-zero count means it was wiped and is now restored, and two consecutive zero counts end the guard.
 5. `GET /share/{key}/status/stream?session=TOKEN` listens on the session's `tokio::sync::Notify`, resolves thumbnails/assets concurrently (`buffer_unordered(4)`), pushes `ready` (`SafeAsset` JSON) or `errored` events immediately, and closes with `done` (`SseDonePayload`) once the client's `POST /share/{key}/upload/finish` beacon arrives and all pending IDs drain.
 
 ### D. Bulk ZIP Downloads
